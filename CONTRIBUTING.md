@@ -69,8 +69,8 @@ they are refused, options, relocations.
 ### YAML tests
 
 `tests/yaml_tests.rs` — YAML-driven verification fixtures in
-`tests/upstream/test-data/` (from the upstream submodule). Schema:
-`tests/upstream/test-schema.yaml`.
+`tests/upstream/test-data/` (from the upstream submodule). The format is described in
+`tests/upstream/docs/testing.md`.
 
 ```bash
 cargo test --test yaml_tests

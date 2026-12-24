@@ -73,8 +73,7 @@ in mind when bumping upstream:
 - **A BTF array type larger than 4 GiB is an error,** as it is in libbpf.
   Upstream's libbtf wraps the size.
 - **Canonical fixtures come from upstream submodule.**
-  YAML tests and schema are read from `tests/upstream/test-data/` and
-  `tests/upstream/test-schema.yaml`, not duplicated in this repo.
+  YAML tests are read from `tests/upstream/test-data/`, not duplicated in this repo.
 - **Test/CI infrastructure is Rust-repo specific.**
   Differential scripts and CI orchestration differ from upstream CMake/Catch2,
   while preserving parity goals.

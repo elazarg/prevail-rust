@@ -29,7 +29,7 @@
 - `src/spec/` — VM ISA types, config, eBPF base types.
 - `tests/upstream/external/bpf_conformance/` — BPF conformance test data and assembler reference (used by `tests/conformance_tests.rs`).
 - `tests/upstream/ebpf-samples/` — Sample ELF objects for verification tests.
-- `tests/upstream/test-data/` and `tests/upstream/test-schema.yaml` — YAML-driven verification fixtures (shared with upstream).
+- `tests/upstream/test-data/` — YAML-driven verification fixtures and the sample inventory (shared with upstream; `tests/upstream/docs/testing.md` describes the format).
 - `tests/` — Integration tests: conformance, ELF verify, YAML, parity invariants, failure slices, CLI help, and focused regressions.
 - `xtask/` — Rust-native developer task runner (`cargo xtask --help`).
 - `docs/` — Architecture and workflow documentation.
@@ -56,7 +56,7 @@ upstream parity testing, performance profiling, and upstream sync workflow.
 - **Public is what a user needs** to load a program, state options, describe a platform, verify, and read the answer. The abstract domains and the analysis are `pub(crate)`, which lets the compiler report what nothing uses. A public item mentions only types that are public themselves; `#![deny(unnameable_types)]` in `src/lib.rs` checks this.
 
 ## Working efficiently
-- When touching YAML-driven fixtures, update schemas in `tests/upstream/test-schema.yaml` if new fields are introduced.
+- YAML-driven fixtures are described in `tests/upstream/docs/testing.md` and checked by the reader in `tests/yaml_tests.rs`; update both if new fields are introduced.
 - Keep runtime/tooling flags documented by updating `README.md` if you introduce new CLI options.
 - When in doubt, favor explicit error handling and early returns to surface problems instead of deferring to implicit behavior.
 - The upstream C++ source is available in the `tests/upstream` submodule and should be used as the canonical reference for parity work.
