@@ -1012,7 +1012,7 @@ fn parse_maps_section_linux(
         let original_fd = if options.mock_map_fds {
             mock_fds[i]
         } else {
-            create_map_linux(s.map_type, s.key_size, s.value_size, s.max_entries)
+            create_map_linux(s.map_type, s.key_size, s.value_size)?
         };
         map_descriptors.push(EbpfMapDescriptor {
             original_fd,
@@ -1068,39 +1068,37 @@ fn resolve_inner_map_references_linux(
 
 // ── create_map_linux ───────────────────────────────────────────────
 
-/// Try to allocate a Linux map via the real `bpf()` syscall.
+/// Create a map with the `bpf()` syscall and return its fd.
 ///
 /// Only invoked when `options.mock_map_fds` is false. The caller handles the
 /// mock path via `mock_map_fds_by_type`.
-fn create_map_linux(map_type_id: u32, key_size: u32, value_size: u32, _max_entries: u32) -> i32 {
-    #[cfg(target_os = "linux")]
-    {
-        const BPF_MAP_TYPE_HASH: u32 = 1;
-        const BPF_F_NO_PREALLOC: u32 = 1;
+#[cfg(target_os = "linux")]
+fn create_map_linux(map_type: u32, key_size: u32, value_size: u32) -> Result<i32, UnmarshalError> {
+    const BPF_MAP_TYPE_HASH: u32 = 1;
+    const BPF_F_NO_PREALLOC: u32 = 1;
+    // As upstream, whatever number the object states.
+    const MAX_ENTRIES: u32 = 20;
 
-        let map_flags = if map_type_id == BPF_MAP_TYPE_HASH {
-            BPF_F_NO_PREALLOC
-        } else {
-            0
-        };
+    let map_flags = if map_type == BPF_MAP_TYPE_HASH {
+        BPF_F_NO_PREALLOC
+    } else {
+        0
+    };
+    super::sys_bpf::bpf_map_create(map_type, key_size, value_size, MAX_ENTRIES, map_flags).map_err(
+        |err| {
+            UnmarshalError(format!(
+                "Failed to create map, {err}: map_type = {map_type}, key_size = {key_size}, \
+                 value_size = {value_size}, max_entries = {MAX_ENTRIES}, map_flags = {map_flags}"
+            ))
+        },
+    )
+}
 
-        match super::sys_bpf::bpf_map_create(map_type_id, key_size, value_size, 20, map_flags) {
-            Ok(fd) => fd,
-            Err(err) => {
-                eprintln!("Failed to create map, {err}");
-                eprintln!(
-                    "Map:\n map_type = {map_type_id}\n key_size = {key_size}\n value_size = {value_size}\n max_entries = 20\n map_flags = {map_flags}"
-                );
-                std::process::exit(2);
-            }
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (map_type_id, key_size, value_size);
-        panic!("cannot create a Linux map on a non-Linux platform");
-    }
+#[cfg(not(target_os = "linux"))]
+fn create_map_linux(_: u32, _: u32, _: u32) -> Result<i32, UnmarshalError> {
+    Err(UnmarshalError(
+        "Failed to create map: not running on Linux".to_string(),
+    ))
 }
 
 // ── LinuxPlatform: EbpfPlatform implementation ─────────────────────
@@ -1383,6 +1381,13 @@ impl EbpfPlatform for LinuxPlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No kernel has a map of this type, and an unprivileged caller is refused before that.
+    #[test]
+    fn a_map_that_cannot_be_created_is_an_error() {
+        let error = create_map_linux(u32::MAX, 4, 4).unwrap_err();
+        assert!(error.0.starts_with("Failed to create map"), "{}", error.0);
+    }
 
     #[test]
     fn test_cgroup_sock_addr_prefixes_map_to_sock_addr_program_type() {

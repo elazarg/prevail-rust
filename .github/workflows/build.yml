@@ -44,7 +44,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run non-parity test suite
-        run: cargo xtask test --no-cache --no-amend
+        run: cargo xtask test --no-cache
 
   upstream_parity:
     runs-on: ubuntu-latest

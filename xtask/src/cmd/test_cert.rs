@@ -10,7 +10,7 @@
 //! - Default ignored paths are `tests/certs/**` and `*.md`; extra exclusions can
 //!   be configured in `.certignore`.
 //! - The runner requires a clean worktree/index except for ignored paths.
-//! - By default, successful certifications are attached to `HEAD` via
+//! - With `--amend`, successful certifications are attached to `HEAD` via
 //!   `git commit --amend --no-edit --only -- <cert-path>`.
 //! - CI must not treat certifications as proof of correctness; they are local
 //!   cache/documentation artifacts and should still be validated by running tests.
@@ -342,6 +342,8 @@ pub fn run_suite(
     );
     if amend {
         attach_cert_to_head(root, spec.name)?;
+    } else {
+        eprintln!("[test-cert] It is not part of HEAD. To attach it, run again with --amend.");
     }
     Ok(())
 }

@@ -31,8 +31,8 @@ workflows. It is not a replacement for CI test execution.
   - With no suite argument, `xtask test` defaults to `all-no-parity`.
   - `all-no-parity` runs formatting/lint plus every test binary (`cargo test -- --test-threads=1`).
   - `all` runs formatting/lint, `cargo test`, and then parity compare (`cargo xtask parity compare`).
-  - By default, amends `HEAD` to attach/update the suite cert file.
-    - opt out: `cargo xtask test <suite> --no-amend`
+  - With `--amend`, amends `HEAD` to attach/update the suite cert file:
+    `cargo xtask test --amend <suite>`.
 
 ## Certification files
 
@@ -95,11 +95,12 @@ If a cert is missing or stale, pre-push fails and prints remediation commands.
 
 ## Amend behavior and certification identity
 
-`xtask test` defaults to `git commit --amend --no-edit --only -- <cert-path>`.
-This keeps certification attached to the commit being certified.
+`xtask test` leaves the certification in the worktree. With `--amend` it runs
+`git commit --amend --no-edit --only -- <cert-path>`, which attaches the certification
+to the commit being certified.
 
 - if the commit was already pushed, updating certification may require `git push --force-with-lease`
-- if you do not want history rewrites, use `--no-amend` and commit cert changes manually
+- to avoid rewriting history, commit the certification yourself
 
 Certification identity is content-based, not commit-ID-based. Verification
 recomputes the expected basis hash and expected suite configuration from the

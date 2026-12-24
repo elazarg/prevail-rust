@@ -87,9 +87,9 @@ enum Command {
         /// Disable cache lookup and force execution.
         #[arg(long)]
         no_cache: bool,
-        /// Do not amend HEAD to attach/update the suite certification.
+        /// Amend HEAD to attach the suite certification, as the pre-push hook requires.
         #[arg(long)]
-        no_amend: bool,
+        amend: bool,
         /// Extra arguments forwarded to the underlying command after `--`.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -318,11 +318,11 @@ fn run(cli: Cli) -> Result<()> {
         Command::Test {
             suite,
             no_cache,
-            no_amend,
+            amend,
             args,
         } => {
             let suite = suite.unwrap_or_else(|| "all-no-parity".to_string());
-            cmd::test_cert::run_suite(&root, &suite, &args, no_cache, !no_amend)
+            cmd::test_cert::run_suite(&root, &suite, &args, no_cache, amend)
         }
     }
 }

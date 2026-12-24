@@ -35,7 +35,7 @@ pub fn run(root: &Path) -> Result<()> {
         eprintln!();
         eprintln!("[pre-push] Refresh certifications with:");
         for suite in suites {
-            eprintln!("  cargo xtask test {suite}");
+            eprintln!("  cargo xtask test --amend {suite}");
         }
         bail!("[pre-push] Missing or stale required certifications.");
     }

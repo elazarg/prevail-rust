@@ -126,7 +126,7 @@ cargo xtask test
 ```
 
 This runs the default non-parity suite (`all-no-parity`) through the local certification/cache workflow used by hooks.
-By default it amends `HEAD` to attach certification metadata (`--no-amend` to opt out).
+It writes the certification to the worktree. `--amend` also amends `HEAD` to attach it, as the `pre-push` hook requires.
 Use plain `cargo test` any time you want a direct, always-run test invocation.
 
 `all-no-parity` is kept as a compatibility alias and runs the same suite:

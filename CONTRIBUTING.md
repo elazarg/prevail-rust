@@ -112,10 +112,10 @@ For full coverage (including parity compare), run:
 cargo xtask test all
 ```
 
-- By default, `xtask test` amends `HEAD` to attach/update the suite certification.
-  Use `--no-amend` to keep certification only in the worktree.
+- `xtask test` writes the suite certification to the worktree. Use `--amend` to amend `HEAD` with it.
 - Use plain `cargo test ...` when you explicitly want a direct, always-run invocation.
 - `pre-push` validates required certifications at `HEAD` and fails if they are missing/stale.
+  `cargo xtask test --amend all` runs the required suite and attaches its certification.
 - Default required suites: `all` (override with `PREVAIL_REQUIRED_CERT_SUITES`, comma-separated).
 - Certification invalidation ignores `*.md` and `tests/certs/**` by default; add custom exclusions in `.certignore`.
 
