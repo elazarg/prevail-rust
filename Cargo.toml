@@ -44,9 +44,15 @@ fixedbitset = "0.5.7"
 name = "prevail"
 path = "src/main.rs"
 
+[[test]]
+name = "elf_verify_tests"
+harness = false
+
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
+# One test for each sample program, read from upstream's inventory.
+libtest-mimic = "0.8"
 # Synthetic ELF construction for hardening tests (e.g. malformed FUNC symbols).
 object = { version = "0.36", features = ["write_std"] }
 

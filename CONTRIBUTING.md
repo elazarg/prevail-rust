@@ -53,12 +53,18 @@ cargo test --test conformance_tests
 
 ### ELF verify tests
 
-`tests/elf_verify_tests.rs` — end-to-end verification of ELF objects from
-`tests/upstream/ebpf-samples/`. Tests cover cilium, linux, suricata, falco, ovs, and more.
+`tests/elf_verify_tests.rs` — verifies every program of the ELF objects in
+`tests/upstream/ebpf-samples/`. The programs and their expected outcomes are read from
+`tests/upstream/test-data/elf_inventory.json`. Each program is a test, named
+`project/object section function`.
 
 ```bash
 cargo test --test elf_verify_tests
+cargo test --test elf_verify_tests -- cilium-core/bpf_host.o
 ```
+
+`tests/elf_object_tests.rs` — what must hold of particular objects beyond that: why
+they are refused, options, relocations.
 
 ### YAML tests
 
@@ -124,7 +130,8 @@ Design rationale and trust model are documented in
 - **Conformance**: Add `.data` file to
   `tests/upstream/external/bpf_conformance/tests/`, register in
   `tests/conformance_tests.rs`.
-- **ELF verify**: Add entry in `tests/elf_verify_tests.rs` (follow existing patterns).
+- **ELF verify**: Add the object and its inventory entry upstream, then update the submodule
+  pointer. There is no list to edit in this repo.
 - **Unit**: Add `#[test]` fn in the relevant `src/` module's `#[cfg(test)]` block.
 
 ## Test Taxonomy
