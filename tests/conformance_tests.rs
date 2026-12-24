@@ -10,32 +10,26 @@
 //!
 //! Ported from `src/test/test_conformance.cpp`.
 
-mod path_config;
+mod common;
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use prevail::crab::ebpf_domain::DomainContext;
+use common::LINUX;
 use prevail::crab::interval::Interval;
 use prevail::crab::string_constraints::StringInvariant;
-use prevail::crab::var_registry::VariableRegistry;
-use prevail::fwd_analyzer;
 use prevail::ir::assembler::bpf_assemble;
 use prevail::ir::program::Program;
-use prevail::ir::unmarshal;
-use prevail::linux::linux_platform::{
-    LinuxPlatform, UNKNOWN_PROGRAM_TYPE_NAME, conformance_groups,
-};
-use prevail::spec::config::EbpfRuntimeConfig;
-use prevail::spec::config::EbpfVerifierOptions;
-use prevail::spec::ebpf_base::EbpfCtxDescriptor;
+use prevail::ir::unmarshal::unmarshal;
+use prevail::linux::linux_platform::{LinuxPlatform, conformance_groups};
+use prevail::spec::config::{EbpfRuntimeConfig, EbpfVerifierOptions};
+use prevail::verify::Analysis;
 
 /// Default total stack size used for conformance-test harness purposes.
 /// The conformance tests always run with default stack options, so using
 /// the default here preserves historical behavior.
 const EBPF_TOTAL_STACK_SIZE: i32 = EbpfRuntimeConfig::DEFAULT_SUBPROGRAM_STACK_SIZE
     * EbpfRuntimeConfig::DEFAULT_MAX_CALL_STACK_FRAMES;
-use prevail::spec::type_descriptors::{EbpfProgramType, ProgramInfo};
 
 // ============================================================================
 // .data file parser
@@ -245,34 +239,6 @@ fn run_conformance_test_case(data_file: &Path) -> ConformanceTestResult {
         Err(e) => panic!("Assembly failed for {}: {e}", data_file.display()),
     };
 
-    // Build conformance context descriptor: {size: 64, data: -1, end: -1, meta: -1}
-    let ctx_descriptor: &'static EbpfCtxDescriptor = Box::leak(Box::new(EbpfCtxDescriptor {
-        size: 64,
-        data: -1,
-        end: -1,
-        meta: -1,
-    }));
-
-    let program_type = EbpfProgramType {
-        name: "conformance_check".to_string(),
-        ctx_descriptor: Some(ctx_descriptor),
-        platform_specific_data: 0,
-        section_prefixes: vec![],
-        is_privileged: false,
-        is_sleepable: false,
-        ctx_writable: true,
-        legacy_packet_access: true,
-        packet_writable: true,
-        ..Default::default()
-    };
-
-    // The context that the test declares is memory.
-    let mut info = ProgramInfo {
-        program_type,
-        runs_ctx_access_as_written: true,
-        ..ProgramInfo::default()
-    };
-
     // Build pre-invariant with optional memory
     let pre_invariant = if !parsed.memory_bytes.is_empty() {
         assert!(
@@ -285,50 +251,29 @@ fn run_conformance_test_case(data_file: &Path) -> ConformanceTestResult {
         StringInvariant::top()
     };
 
-    // Build platform with callx support
-    let mut platform = LinuxPlatform::new();
-    platform.conformance_groups |= conformance_groups::CALLX;
-    // The test names no Linux program type. To the Linux helper tables it is a program of unknown type,
-    // which may call what some program type may.
-    platform.set_program_type(&EbpfProgramType {
-        name: UNKNOWN_PROGRAM_TYPE_NAME.to_string(),
-        ..info.program_type.clone()
-    });
-
+    // The context that the test declares is memory.
+    let info = common::info_with_ctx(&common::TEST_CTX);
+    let platform = LinuxPlatform {
+        conformance_groups: LINUX.conformance_groups | conformance_groups::CALLX,
+    };
     let options = EbpfVerifierOptions::default();
 
-    // Unmarshal
-    let mut notes = Vec::new();
-    let Ok(inst_seq) = unmarshal::unmarshal(&insts, &mut notes, &info, &platform, &options) else {
-        return ConformanceTestResult {
-            success: false,
-            r0_value: Interval::top(),
-        };
+    let refused = ConformanceTestResult {
+        success: false,
+        r0_value: Interval::top(),
     };
-
-    // Build program
-    let Ok(prog) = Program::from_sequence(&inst_seq, &mut info, &platform, &options) else {
-        return ConformanceTestResult {
-            success: false,
-            r0_value: Interval::top(),
-        };
+    let Ok(inst_seq) = unmarshal(&insts, &mut Vec::new(), &info, &platform, &options) else {
+        return refused;
     };
-
-    let ctx = DomainContext {
-        program_info: &info,
-        program: &prog,
-        options: &options,
-        platform: &platform,
+    let Ok(prog) = Program::from_sequence(&inst_seq, &info, &platform, &options) else {
+        return refused;
     };
-
-    let mut registry = VariableRegistry::new();
-
-    let result = fwd_analyzer::analyze_with_entry(&prog, &pre_invariant, &ctx, &mut registry)
+    let analysis = Analysis::run_from(prog, &pre_invariant, &info, &platform, &options)
         .expect("analysis failed");
 
     ConformanceTestResult {
-        success: !result.failed,
-        r0_value: result.exit_value,
+        success: analysis.passed(),
+        r0_value: analysis.result.exit_value,
     }
 }
 
@@ -337,7 +282,7 @@ fn run_conformance_test_case(data_file: &Path) -> ConformanceTestResult {
 // ============================================================================
 
 fn data_file_path(filename: &str) -> std::path::PathBuf {
-    std::path::PathBuf::from(path_config::UPSTREAM_BPF_CONFORMANCE_TESTS_DIR).join(filename)
+    std::path::PathBuf::from(common::UPSTREAM_BPF_CONFORMANCE_TESTS_DIR).join(filename)
 }
 
 fn assert_conformance_pass(filename: &str) {

@@ -891,7 +891,10 @@ impl<'a> Unmarshaller<'a> {
                     }));
                 }
 
-                if !self.platform.is_helper_usable(inst.imm) {
+                if !self
+                    .platform
+                    .is_helper_usable(inst.imm, &self.info.program_type)
+                {
                     let name = self
                         .platform
                         .try_get_helper_prototype(inst.imm)

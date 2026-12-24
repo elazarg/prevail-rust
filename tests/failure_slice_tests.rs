@@ -5,112 +5,42 @@
 //!
 //! Ports `src/test/test_failure_slice.cpp`.
 
-mod path_config;
+mod common;
 
-use prevail::crab::ebpf_domain::DomainContext;
-use prevail::crab::var_registry::VariableRegistry;
-use prevail::elf_loader;
-use prevail::fwd_analyzer;
-use prevail::ir::program::Program;
+use common::{analyze_loaded, load_program};
 use prevail::ir::syntax::{Instruction, Reg};
-use prevail::ir::unmarshal;
-use prevail::linux::linux_platform::LinuxPlatform;
-use prevail::result::{AnalysisResult, FailureSlice, SliceParams};
+use prevail::result::{FailureSlice, SliceParams};
 use prevail::spec::config::{EbpfVerifierOptions, VerbosityOptions};
-use prevail::spec::type_descriptors::ProgramInfo;
+use prevail::verify::Analysis;
 
-/// Full analysis state for further inspection.
-struct AnalysisState {
-    result: AnalysisResult,
-    program: Program,
-    info: ProgramInfo,
-    registry: VariableRegistry,
-    platform: LinuxPlatform,
-    opts: EbpfVerifierOptions,
-}
-
-impl AnalysisState {
-    /// Compute failure slices from the analysis result.
-    fn compute_slices(&mut self) -> Vec<FailureSlice> {
-        let ctx = DomainContext {
-            program_info: &self.info,
-            program: &self.program,
-            options: &self.opts,
-            platform: &self.platform,
-        };
-        self.result.compute_failure_slices(
-            &self.program,
-            &ctx,
-            &mut self.registry,
-            SliceParams::default(),
-        )
-    }
-}
-
-/// Load, analyze with deps collection, and return full state.
-fn analyze_with_deps(filename: &str, section: &str) -> AnalysisState {
-    analyze_sample(filename, section, false)
-}
-
-/// Analyze a sample. One written for a context of its own, which no Linux program type has, is
-/// analyzed with `context_is_memory`: as on a platform that runs context accesses as written, where a
-/// context without a layout is memory and loads from it yield numbers. On Linux itself such a program
-/// is rejected at its first load from the context.
-fn analyze_sample(filename: &str, section: &str, context_is_memory: bool) -> AnalysisState {
-    let resolved = path_config::upstream_ebpf_sample_path(filename);
-    let opts = EbpfVerifierOptions {
-        mock_map_fds: true,
+/// The options that slices need: the dependencies of each instruction are collected.
+fn slicing_options() -> EbpfVerifierOptions {
+    EbpfVerifierOptions {
         verbosity_opts: VerbosityOptions {
             collect_instruction_deps: true,
             ..Default::default()
         },
         ..Default::default()
-    };
-
-    let mut platform = LinuxPlatform::new();
-    let raw_progs = elf_loader::read_elf_file(&resolved, section, "", &opts, &mut platform)
-        .unwrap_or_else(|e| panic!("Failed to load ELF {resolved}: {e}"));
-    assert_eq!(
-        raw_progs.len(),
-        1,
-        "Expected 1 program in section '{section}'"
-    );
-    let raw_prog = &raw_progs[0];
-
-    platform.map_descriptors = raw_prog.info.map_descriptors.clone();
-    platform.set_program_type(&raw_prog.info.program_type);
-
-    let mut info = raw_prog.info.clone();
-    if context_is_memory {
-        info.runs_ctx_access_as_written = true;
-        info.program_type.ctx_layout = None;
     }
-    let insts = &raw_prog.prog;
+}
 
-    let mut notes = Vec::new();
-    let inst_seq = unmarshal::unmarshal(insts, &mut notes, &info, &platform, &opts)
-        .expect("Failed to unmarshal");
+fn analyze_with_deps(sample: &str, section: &str) -> Analysis<'static> {
+    analyze_loaded(load_program(sample, section), slicing_options())
+}
 
-    let program = Program::from_sequence(&inst_seq, &mut info, &platform, &opts)
-        .expect("Failed to build CFG");
+/// Analyze a sample written for a context of its own, which no Linux program type has: as on a
+/// platform that runs context accesses as written, where a context without a layout is memory and
+/// loads from it yield numbers. On Linux itself such a program is rejected at its first load from
+/// the context.
+fn analyze_with_own_context(sample: &str, section: &str) -> Analysis<'static> {
+    let mut program = load_program(sample, section);
+    program.info.runs_ctx_access_as_written = true;
+    program.info.program_type.ctx_layout = None;
+    analyze_loaded(program, slicing_options())
+}
 
-    let ctx = DomainContext {
-        program_info: &info,
-        program: &program,
-        options: &opts,
-        platform: &platform,
-    };
-    let mut registry = VariableRegistry::new();
-    let result = fwd_analyzer::analyze(&program, &ctx, &mut registry).expect("analysis failed");
-
-    AnalysisState {
-        result,
-        program,
-        info,
-        registry,
-        platform,
-        opts,
-    }
+fn slices(analysis: &mut Analysis) -> Vec<FailureSlice> {
+    analysis.failure_slices(SliceParams::default())
 }
 
 /// Print each instruction on its own, as `--failure-slice` does by default.
@@ -124,11 +54,6 @@ const UNSIMPLIFIED: VerbosityOptions = VerbosityOptions {
     compact_slice: false,
 };
 
-fn sample_exists(relative: &str) -> bool {
-    let path = path_config::upstream_ebpf_sample_path(relative);
-    std::path::Path::new(&path).exists()
-}
-
 // ============================================================================
 // Integration tests
 // ============================================================================
@@ -136,11 +61,7 @@ fn sample_exists(relative: &str) -> bool {
 #[test]
 fn failure_slice_badmapptr() {
     let sample = "build/badmapptr.o";
-    if !sample_exists(sample) {
-        eprintln!("SKIP: sample file not found: {sample}");
-        return;
-    }
-    let slices = analyze_with_deps(sample, "test").compute_slices();
+    let slices = slices(&mut analyze_with_deps(sample, "test"));
 
     assert_eq!(slices.len(), 1);
     assert_eq!(slices[0].relevance.len(), 2);
@@ -155,11 +76,7 @@ fn failure_slice_badmapptr() {
 #[test]
 fn failure_slice_exposeptr() {
     let sample = "build/exposeptr.o";
-    if !sample_exists(sample) {
-        eprintln!("SKIP: sample file not found: {sample}");
-        return;
-    }
-    let slices = analyze_with_deps(sample, ".text").compute_slices();
+    let slices = slices(&mut analyze_with_deps(sample, ".text"));
 
     assert_eq!(slices.len(), 1);
     assert!(!slices[0].relevance.is_empty());
@@ -171,11 +88,7 @@ fn failure_slice_exposeptr() {
 #[test]
 fn failure_slice_nullmapref() {
     let sample = "build/nullmapref.o";
-    if !sample_exists(sample) {
-        eprintln!("SKIP: sample file not found: {sample}");
-        return;
-    }
-    let slices = analyze_with_deps(sample, "test").compute_slices();
+    let slices = slices(&mut analyze_with_deps(sample, "test"));
 
     assert!(!slices.is_empty());
     assert!(!slices[0].relevance.is_empty());
@@ -184,34 +97,26 @@ fn failure_slice_nullmapref() {
 #[test]
 fn passing_program_no_slices() {
     let sample = "build/stackok.o";
-    if !sample_exists(sample) {
-        eprintln!("SKIP: sample file not found: {sample}");
-        return;
-    }
-    let mut state = analyze_with_deps(sample, ".text");
+    let mut analysis = analyze_with_deps(sample, ".text");
 
-    assert!(!state.result.failed);
-    assert!(state.compute_slices().is_empty());
+    assert!(analysis.passed());
+    assert!(slices(&mut analysis).is_empty());
 }
 
 #[test]
 fn print_failure_slices_structured_output() {
     let sample = "build/badmapptr.o";
-    if !sample_exists(sample) {
-        eprintln!("SKIP: sample file not found: {sample}");
-        return;
-    }
-    let mut state = analyze_with_deps(sample, "test");
-    let slices = state.compute_slices();
+    let mut analysis = analyze_with_deps(sample, "test");
+    let slices = slices(&mut analysis);
 
     let mut output = Vec::new();
     prevail::printing::print_failure_slices(
         &mut output,
-        &state.program,
-        &state.info,
+        &analysis.program,
+        analysis.info(),
         &UNSIMPLIFIED,
-        &state.result,
-        &state.registry,
+        &analysis.result,
+        &analysis.registry,
         &slices,
     )
     .unwrap();
@@ -240,12 +145,8 @@ fn print_failure_slices_structured_output() {
 #[test]
 fn assume_guard_registers_in_slice() {
     let sample = "build/dependent_read.o";
-    if !sample_exists(sample) {
-        eprintln!("SKIP: sample file not found: {sample}");
-        return;
-    }
-    let mut state = analyze_with_deps(sample, "xdp");
-    let slices = state.compute_slices();
+    let mut analysis = analyze_with_deps(sample, "xdp");
+    let slices = slices(&mut analysis);
 
     assert!(!slices.is_empty());
     let slice = &slices[0];
@@ -254,7 +155,10 @@ fn assume_guard_registers_in_slice() {
     // Check that at least one Assume label is in the slice
     let mut found_assume_in_slice = false;
     for (label, relevance) in &slice.relevance {
-        if matches!(state.program.instruction_at(label), Instruction::Assume(_)) {
+        if matches!(
+            analysis.program.instruction_at(label),
+            Instruction::Assume(_)
+        ) {
             found_assume_in_slice = true;
             assert!(!relevance.registers.is_empty());
             break;
@@ -266,12 +170,8 @@ fn assume_guard_registers_in_slice() {
 #[test]
 fn empty_seed_includes_failing_label() {
     let sample = "build/bounded_loop.o";
-    if !sample_exists(sample) {
-        eprintln!("SKIP: sample file not found: {sample}");
-        return;
-    }
-    let mut state = analyze_with_deps(sample, "test");
-    let slices = state.compute_slices();
+    let mut analysis = analyze_with_deps(sample, "test");
+    let slices = slices(&mut analysis);
     if slices.is_empty() {
         // bounded_loop may pass verification depending on build
         eprintln!("SKIP: program passed verification (no failure slices)");
@@ -289,11 +189,7 @@ fn empty_seed_includes_failing_label() {
 #[test]
 fn loop_reports_all_independent_failures() {
     let sample = "build/loop.o";
-    if !sample_exists(sample) {
-        eprintln!("SKIP: sample file not found: {sample}");
-        return;
-    }
-    let slices = analyze_sample(sample, "test_md", true).compute_slices();
+    let slices = slices(&mut analyze_with_own_context(sample, "test_md"));
 
     assert_eq!(slices.len(), 2);
     assert_ne!(slices[0].failing_label, slices[1].failing_label);
@@ -303,22 +199,18 @@ fn loop_reports_all_independent_failures() {
 #[test]
 fn print_failure_slices_renders_section_per_failure() {
     let sample = "build/loop.o";
-    if !sample_exists(sample) {
-        eprintln!("SKIP: sample file not found: {sample}");
-        return;
-    }
-    let mut state = analyze_sample(sample, "test_md", true);
-    let slices = state.compute_slices();
+    let mut analysis = analyze_with_own_context(sample, "test_md");
+    let slices = slices(&mut analysis);
     assert_eq!(slices.len(), 2);
 
     let mut output = Vec::new();
     prevail::printing::print_failure_slices(
         &mut output,
-        &state.program,
-        &state.info,
+        &analysis.program,
+        analysis.info(),
         &UNSIMPLIFIED,
-        &state.result,
-        &state.registry,
+        &analysis.result,
+        &analysis.registry,
         &slices,
     )
     .unwrap();

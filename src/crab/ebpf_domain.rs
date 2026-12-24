@@ -83,6 +83,11 @@ impl DomainContext<'_> {
     pub fn runtime(&self) -> &EbpfRuntimeConfig {
         &self.options.runtime
     }
+
+    /// The map that `map_fd` designates in the program.
+    pub fn map_descriptor(&self, map_fd: i32) -> Option<&EbpfMapDescriptor> {
+        self.platform.get_map_descriptor(map_fd, self.program_info)
+    }
 }
 
 // ============================================================================
@@ -272,7 +277,7 @@ impl EbpfDomain {
         let (start_fd, end_fd) = self.get_map_fd_range(map_fd_reg, ctx, registry)?;
         let mut result_type: Option<u32> = None;
         for map_fd in start_fd..=end_fd {
-            let map = ctx.platform.get_map_descriptor(map_fd)?;
+            let map = ctx.map_descriptor(map_fd)?;
             match result_type {
                 None => result_type = Some(map.map_type),
                 Some(t) if t != map.map_type => return None,
@@ -292,7 +297,7 @@ impl EbpfDomain {
         let (start_fd, end_fd) = self.get_map_fd_range(map_fd_reg, ctx, registry)?;
         let mut result: Option<u32> = None;
         for map_fd in start_fd..=end_fd {
-            let map = ctx.platform.get_map_descriptor(map_fd)?;
+            let map = ctx.map_descriptor(map_fd)?;
             if map.inner_map_fd == NO_INNER_MAP_FD {
                 // Nothing says which maps this one holds, so nothing is known about the map a
                 // lookup yields.
@@ -321,7 +326,7 @@ impl EbpfDomain {
         };
         let mut result = Interval::bottom();
         for map_fd in start_fd..=end_fd {
-            if let Some(map) = ctx.platform.get_map_descriptor(map_fd) {
+            if let Some(map) = ctx.map_descriptor(map_fd) {
                 result = result.join(&Interval::from_i64(field(map)));
             } else {
                 return Interval::top();

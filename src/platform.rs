@@ -37,6 +37,10 @@ pub struct KsymBtfId {
 ///   `modifies_map`. The verifier does not read `might_sleep` and `unsupported`: they are
 ///   there for the platform's own `is_helper_usable` to act on.
 ///
+/// A platform holds nothing about the program being verified: what depends on the program is
+/// asked with its `EbpfProgramType` or `ProgramInfo`. One platform can therefore serve any number
+/// of programs, in any order.
+///
 /// The C++ code uses a struct of function pointers (`ebpf_platform_t`).
 /// In Rust we model this as a trait so that different platforms (Linux,
 /// Windows, mock/test) can provide their own implementations.
@@ -56,8 +60,8 @@ pub trait EbpfPlatform {
         None
     }
 
-    /// Whether helper number `n` is available on this platform.
-    fn is_helper_usable(&self, n: i32) -> bool;
+    /// Whether a program of type `program_type` may call helper number `n` on this platform.
+    fn is_helper_usable(&self, n: i32, program_type: &EbpfProgramType) -> bool;
 
     /// Resolve a builtin libc call name (e.g. `memset`) into a synthetic call id.
     ///
@@ -103,7 +107,7 @@ pub trait EbpfPlatform {
 
     /// Parse legacy map records from the raw "maps" section data.
     fn parse_maps_section(
-        &mut self,
+        &self,
         descriptors: &mut Vec<EbpfMapDescriptor>,
         data: &[u8],
         record_size: usize,
@@ -117,8 +121,17 @@ pub trait EbpfPlatform {
         descriptors: &mut Vec<EbpfMapDescriptor>,
     ) -> Result<(), UnmarshalError>;
 
-    /// Look up a map descriptor by its file descriptor.
-    fn get_map_descriptor(&self, map_fd: i32) -> Option<&EbpfMapDescriptor>;
+    /// The map that `map_fd` designates in the program that `info` describes. Unless a platform
+    /// knows of other maps, it is one that the program's object defines.
+    fn get_map_descriptor<'a>(
+        &'a self,
+        map_fd: i32,
+        info: &'a ProgramInfo,
+    ) -> Option<&'a EbpfMapDescriptor> {
+        info.map_descriptors
+            .iter()
+            .find(|map| map.original_fd == map_fd)
+    }
 
     /// Convert a platform-specific map type number to an `EbpfMapType`.
     fn get_map_type(&self, platform_specific_type: u32) -> EbpfMapType;

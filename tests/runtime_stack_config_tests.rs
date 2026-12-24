@@ -8,71 +8,17 @@
 //! a program accepted at 512-byte per-frame stack is rejected when the
 //! per-frame stack is reduced below what the program needs.
 
-use prevail::crab::ebpf_domain::DomainContext;
-use prevail::crab::var_registry::VariableRegistry;
-use prevail::fwd_analyzer;
-use prevail::ir::assembler::bpf_assemble;
-use prevail::ir::program::Program;
-use prevail::ir::unmarshal;
-use prevail::linux::linux_platform::LinuxPlatform;
-use prevail::spec::config::{EbpfRuntimeConfig, EbpfVerifierOptions};
-use prevail::spec::ebpf_base::EbpfCtxDescriptor;
-use prevail::spec::type_descriptors::{EbpfProgramType, ProgramInfo};
+mod common;
 
-static TEST_CTX: EbpfCtxDescriptor = EbpfCtxDescriptor {
-    size: 32,
-    data: 0,
-    end: 8,
-    meta: -1,
-};
+use common::analyze_asm_with;
+use prevail::spec::config::{EbpfRuntimeConfig, EbpfVerifierOptions};
 
 /// Verify an assembly program under the given options.
 /// Returns `Ok(())` on accept, `Err(message)` on reject.
 fn verify(asm: &str, options: &EbpfVerifierOptions) -> Result<(), String> {
-    let instructions = bpf_assemble(asm).map_err(|e| format!("assemble error: {e}"))?;
-
-    let program_type = EbpfProgramType {
-        name: "test".to_string(),
-        ctx_descriptor: Some(&TEST_CTX),
-        platform_specific_data: 0,
-        section_prefixes: vec![],
-        is_privileged: false,
-        is_sleepable: false,
-        ctx_writable: true,
-        legacy_packet_access: true,
-        packet_writable: true,
-        ..Default::default()
-    };
-    let mut info = ProgramInfo {
-        program_type,
-        ..ProgramInfo::default()
-    };
-    let platform = LinuxPlatform::new();
-
-    let mut notes = Vec::new();
-    let inst_seq = unmarshal::unmarshal(&instructions, &mut notes, &info, &platform, options)
-        .map_err(|e| format!("unmarshal error: {e}"))?;
-
-    let program = Program::from_sequence(&inst_seq, &mut info, &platform, options)
-        .map_err(|e| format!("cfg build error: {e}"))?;
-
-    let ctx = DomainContext {
-        program_info: &info,
-        program: &program,
-        options,
-        platform: &platform,
-    };
-    let mut registry = VariableRegistry::new();
-    let result = fwd_analyzer::analyze(&program, &ctx, &mut registry).expect("analysis failed");
-
-    if result.failed {
-        let msg = result
-            .find_first_error()
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "unknown error".to_string());
-        Err(msg)
-    } else {
-        Ok(())
+    match analyze_asm_with(asm, *options).result.find_first_error() {
+        None => Ok(()),
+        Some(error) => Err(error.to_string()),
     }
 }
 

@@ -9,16 +9,8 @@
 //! invariant output. Tests are generated from the parity comparison diff.
 //! When a test fails, it means Rust is missing a constraint that C++ produces.
 
-mod path_config;
+mod common;
 
-use prevail::crab::ebpf_domain::DomainContext;
-use prevail::crab::var_registry::VariableRegistry;
-use prevail::elf_loader;
-use prevail::fwd_analyzer;
-use prevail::ir::program::Program;
-use prevail::ir::unmarshal;
-use prevail::linux::linux_platform::LinuxPlatform;
-use prevail::printing;
 use prevail::spec::config::{EbpfVerifierOptions, VerbosityOptions};
 
 // ============================================================================
@@ -26,52 +18,9 @@ use prevail::spec::config::{EbpfVerifierOptions, VerbosityOptions};
 // ============================================================================
 
 /// Run verification on an ELF section and return the verbose invariant output.
-fn verbose_output(elf_relative: &str, section: &str) -> String {
-    let path = path_config::upstream_ebpf_sample_path(elf_relative);
-    let opts = EbpfVerifierOptions {
-        mock_map_fds: true,
-        ..Default::default()
-    };
-    let mut platform = LinuxPlatform::new();
-    let mut raw_progs = elf_loader::read_elf_file(&path, section, "", &opts, &mut platform)
-        .unwrap_or_else(|e| panic!("Failed to load {path} section={section}: {e}"));
-    assert!(
-        !raw_progs.is_empty(),
-        "No programs in {elf_relative} section={section}"
-    );
-    let raw_prog = &mut raw_progs[0];
-
-    platform.map_descriptors = raw_prog.info.map_descriptors.clone();
-    platform.set_program_type(&raw_prog.info.program_type);
-
-    let mut notes = Vec::new();
-    let inst_seq =
-        unmarshal::unmarshal(&raw_prog.prog, &mut notes, &raw_prog.info, &platform, &opts)
-            .expect("Failed to unmarshal");
-    let program = Program::from_sequence(&inst_seq, &mut raw_prog.info, &platform, &opts)
-        .expect("Failed to build CFG");
-
-    let ctx = DomainContext {
-        program_info: &raw_prog.info,
-        program: &program,
-        options: &opts,
-        platform: &platform,
-    };
-    let mut registry = VariableRegistry::new();
-    let result = fwd_analyzer::analyze(&program, &ctx, &mut registry).expect("analysis failed");
-
-    let mut buf = Vec::new();
-    let verbosity = VerbosityOptions::default();
-    printing::print_invariants(
-        &mut buf,
-        &program,
-        &raw_prog.info,
-        &verbosity,
-        &result,
-        &registry,
-    )
-    .expect("print_invariants failed");
-    String::from_utf8(buf).expect("non-UTF-8 invariant output")
+fn verbose_output(sample: &str, section: &str) -> String {
+    let analysis = common::analyze_sample(sample, section, EbpfVerifierOptions::default());
+    common::printed_invariants(&analysis, &VerbosityOptions::default())
 }
 
 /// Assert that the verbose output contains a specific property string.

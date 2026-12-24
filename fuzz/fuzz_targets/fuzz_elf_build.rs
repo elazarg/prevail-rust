@@ -123,11 +123,11 @@ fuzz_target!(|input: FuzzElf| {
         return;
     };
 
-    let mut platform = LinuxPlatform::new();
+    let platform = LinuxPlatform::new();
     let opts = EbpfVerifierOptions {
         mock_map_fds: true,
         ..EbpfVerifierOptions::default()
     };
     // `read_elf` is the load entry point.
-    let _ = read_elf(&data, "fuzz.o", "", "", &opts, &mut platform);
+    let _ = read_elf(&data, "fuzz.o", "", "", &opts, &platform);
 });

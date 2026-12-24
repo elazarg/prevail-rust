@@ -6,7 +6,7 @@
 //! error, and `--asm` prints no line info but ends with the map descriptors.
 //! The expected texts are the upstream C++ verifier's output.
 
-mod path_config;
+mod common;
 
 use std::process::Command;
 
@@ -19,7 +19,7 @@ fn run_prevail(args: &[&str]) -> String {
 }
 
 fn badmapptr() -> String {
-    path_config::upstream_ebpf_sample_path("build/badmapptr.o")
+    common::sample_path("build/badmapptr.o")
 }
 
 #[test]

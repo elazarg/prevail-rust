@@ -8,58 +8,49 @@
 //! Tests real ELF `.o` files from `ebpf-samples/` through the full
 //! verification pipeline: load → unmarshal → CFG → analyze → check result.
 
-mod path_config;
+mod common;
 
-use prevail::crab::ebpf_domain::DomainContext;
-use prevail::crab::var_registry::VariableRegistry;
+use common::{LINUX, load_program, sample_path};
 use prevail::elf_loader;
-use prevail::fwd_analyzer;
 use prevail::ir::program::Program;
 use prevail::ir::unmarshal;
 use prevail::linux::linux_platform::LinuxPlatform;
 use prevail::spec::config::{EbpfRuntimeConfig, EbpfVerifierOptions};
+use prevail::spec::type_descriptors::RawProgram;
+use prevail::verify::{VerifyError, verify};
 
 // ============================================================================
 // Test helpers
 // ============================================================================
 
+/// Load a section and pick the program to verify.
+fn load(
+    path: &str,
+    section: &str,
+    program_name: &str,
+    expected_count: usize,
+    opts: &EbpfVerifierOptions,
+) -> Result<RawProgram, elf_loader::UnmarshalError> {
+    let sample = path.strip_prefix("ebpf-samples/").expect("a sample");
+    let programs = elf_loader::read_elf_file(&sample_path(sample), section, "", opts, &LINUX)?;
+    assert_eq!(
+        programs.len(),
+        expected_count,
+        "programs in {path} {section}"
+    );
+    Ok(programs
+        .into_iter()
+        .find(|p| expected_count == 1 || p.function_name == program_name)
+        .unwrap_or_else(|| panic!("no program {program_name} in {path} {section}")))
+}
+
+fn verdict(program: &RawProgram, opts: &EbpfVerifierOptions) -> Result<bool, VerifyError> {
+    verify(&program.prog, &program.info, &LINUX, opts).map(|analysis| analysis.passed())
+}
+
 /// Verify a section in an ELF file, returning whether verification passed.
 fn verify_section(path: &str, section: &str, opts: &EbpfVerifierOptions) -> bool {
-    let resolved_path = if let Some(rel) = path.strip_prefix("ebpf-samples/") {
-        path_config::upstream_ebpf_sample_path(rel)
-    } else {
-        path.to_string()
-    };
-    let mut platform = LinuxPlatform::new();
-    let mut raw_progs = elf_loader::read_elf_file(&resolved_path, section, "", opts, &mut platform)
-        .expect("Failed to load ELF");
-    assert_eq!(
-        raw_progs.len(),
-        1,
-        "Expected 1 program in section '{section}'"
-    );
-    let raw_prog = &mut raw_progs[0];
-
-    platform.map_descriptors = raw_prog.info.map_descriptors.clone();
-    platform.set_program_type(&raw_prog.info.program_type);
-
-    let mut notes = Vec::new();
-    let inst_seq =
-        unmarshal::unmarshal(&raw_prog.prog, &mut notes, &raw_prog.info, &platform, opts)
-            .expect("Failed to unmarshal");
-
-    let program = Program::from_sequence(&inst_seq, &mut raw_prog.info, &platform, opts)
-        .expect("Failed to build CFG");
-
-    let ctx = DomainContext {
-        program_info: &raw_prog.info,
-        program: &program,
-        options: opts,
-        platform: &platform,
-    };
-    let mut registry = VariableRegistry::new();
-    let result = fwd_analyzer::analyze(&program, &ctx, &mut registry).expect("analysis failed");
-    !result.failed
+    verify_program(path, section, "", 1, opts)
 }
 
 /// Verify a specific named program in a multi-program section.
@@ -70,93 +61,16 @@ fn verify_program(
     expected_count: usize,
     opts: &EbpfVerifierOptions,
 ) -> bool {
-    let resolved_path = if let Some(rel) = path.strip_prefix("ebpf-samples/") {
-        path_config::upstream_ebpf_sample_path(rel)
-    } else {
-        path.to_string()
-    };
-    let mut platform = LinuxPlatform::new();
-    let mut raw_progs = elf_loader::read_elf_file(&resolved_path, section, "", opts, &mut platform)
-        .expect("Failed to load ELF");
-    assert_eq!(
-        raw_progs.len(),
-        expected_count,
-        "Expected {expected_count} programs in section '{section}'"
-    );
-
-    for raw_prog in &mut raw_progs {
-        if expected_count == 1 || raw_prog.function_name == program_name {
-            platform.map_descriptors = raw_prog.info.map_descriptors.clone();
-            platform.set_program_type(&raw_prog.info.program_type);
-
-            let mut notes = Vec::new();
-            let inst_seq =
-                unmarshal::unmarshal(&raw_prog.prog, &mut notes, &raw_prog.info, &platform, opts)
-                    .expect("Failed to unmarshal");
-
-            let program = Program::from_sequence(&inst_seq, &mut raw_prog.info, &platform, opts)
-                .expect("Failed to build CFG");
-
-            let ctx = DomainContext {
-                program_info: &raw_prog.info,
-                program: &program,
-                options: opts,
-                platform: &platform,
-            };
-            let mut registry = VariableRegistry::new();
-            let result =
-                fwd_analyzer::analyze(&program, &ctx, &mut registry).expect("analysis failed");
-            return !result.failed;
-        }
-    }
-    panic!("Program '{program_name}' not found in section '{section}'");
+    let program = load(path, section, program_name, expected_count, opts).expect("load");
+    verdict(&program, opts).expect("refused before the analysis")
 }
 
-/// Like `verify_section` but returns false on any error (load, unmarshal, CFG, analysis).
-/// Used by reject tests where errors count as rejections.
+/// Like `verify_section`, but a program refused before the analysis counts as rejected.
 fn try_verify_section(path: &str, section: &str, opts: &EbpfVerifierOptions) -> bool {
-    let resolved_path = if let Some(rel) = path.strip_prefix("ebpf-samples/") {
-        path_config::upstream_ebpf_sample_path(rel)
-    } else {
-        path.to_string()
-    };
-    let mut platform = LinuxPlatform::new();
-    let Ok(mut raw_progs) =
-        elf_loader::read_elf_file(&resolved_path, section, "", opts, &mut platform)
-    else {
-        return false;
-    };
-    if raw_progs.len() != 1 {
-        return false;
-    }
-    let raw_prog = &mut raw_progs[0];
-
-    platform.map_descriptors = raw_prog.info.map_descriptors.clone();
-    platform.set_program_type(&raw_prog.info.program_type);
-
-    let mut notes = Vec::new();
-    let Ok(inst_seq) =
-        unmarshal::unmarshal(&raw_prog.prog, &mut notes, &raw_prog.info, &platform, opts)
-    else {
-        return false;
-    };
-
-    let Ok(program) = Program::from_sequence(&inst_seq, &mut raw_prog.info, &platform, opts) else {
-        return false;
-    };
-
-    let ctx = DomainContext {
-        program_info: &raw_prog.info,
-        program: &program,
-        options: opts,
-        platform: &platform,
-    };
-    let mut registry = VariableRegistry::new();
-    let result = fwd_analyzer::analyze(&program, &ctx, &mut registry).expect("analysis failed");
-    !result.failed
+    try_verify_program(path, section, "", 1, opts)
 }
 
-/// Like `verify_program` but returns false on any error.
+/// Like `verify_program`, but a program refused before the analysis counts as rejected.
 fn try_verify_program(
     path: &str,
     section: &str,
@@ -164,52 +78,8 @@ fn try_verify_program(
     expected_count: usize,
     opts: &EbpfVerifierOptions,
 ) -> bool {
-    let resolved_path = if let Some(rel) = path.strip_prefix("ebpf-samples/") {
-        path_config::upstream_ebpf_sample_path(rel)
-    } else {
-        path.to_string()
-    };
-    let mut platform = LinuxPlatform::new();
-    let Ok(mut raw_progs) =
-        elf_loader::read_elf_file(&resolved_path, section, "", opts, &mut platform)
-    else {
-        return false;
-    };
-    if raw_progs.len() != expected_count {
-        return false;
-    }
-
-    for raw_prog in &mut raw_progs {
-        if expected_count == 1 || raw_prog.function_name == program_name {
-            platform.map_descriptors = raw_prog.info.map_descriptors.clone();
-            platform.set_program_type(&raw_prog.info.program_type);
-
-            let mut notes = Vec::new();
-            let Ok(inst_seq) =
-                unmarshal::unmarshal(&raw_prog.prog, &mut notes, &raw_prog.info, &platform, opts)
-            else {
-                return false;
-            };
-
-            let Ok(program) =
-                Program::from_sequence(&inst_seq, &mut raw_prog.info, &platform, opts)
-            else {
-                return false;
-            };
-
-            let ctx = DomainContext {
-                program_info: &raw_prog.info,
-                program: &program,
-                options: opts,
-                platform: &platform,
-            };
-            let mut registry = VariableRegistry::new();
-            let result =
-                fwd_analyzer::analyze(&program, &ctx, &mut registry).expect("analysis failed");
-            return !result.failed;
-        }
-    }
-    false
+    load(path, section, program_name, expected_count, opts)
+        .is_ok_and(|program| verdict(&program, opts).unwrap_or(false))
 }
 
 fn default_opts() -> EbpfVerifierOptions {
@@ -236,7 +106,7 @@ fn strict_opts() -> EbpfVerifierOptions {
 
 #[test]
 fn fail_load_elf_not_found() {
-    let mut platform = LinuxPlatform::new();
+    let platform = LinuxPlatform::new();
     let opts = default_opts();
     assert!(
         elf_loader::read_elf_file(
@@ -244,7 +114,7 @@ fn fail_load_elf_not_found() {
             "2/1",
             "",
             &opts,
-            &mut platform
+            &platform
         )
         .is_err()
     );
@@ -252,14 +122,14 @@ fn fail_load_elf_not_found() {
 
 #[test]
 fn fail_load_elf_bad_section() {
-    let mut platform = LinuxPlatform::new();
+    let platform = LinuxPlatform::new();
     let opts = default_opts();
     let result = elf_loader::read_elf_file(
         "ebpf-samples/cilium/bpf_lxc.o",
         "not-found",
         "",
         &opts,
-        &mut platform,
+        &platform,
     );
     // Should either error or return empty
     assert!(result.is_err() || result.unwrap().is_empty());
@@ -267,7 +137,7 @@ fn fail_load_elf_bad_section() {
 
 #[test]
 fn fail_load_elf_badrelo() {
-    let mut platform = LinuxPlatform::new();
+    let platform = LinuxPlatform::new();
     let opts = default_opts();
     assert!(
         elf_loader::read_elf_file(
@@ -275,7 +145,7 @@ fn fail_load_elf_badrelo() {
             ".text",
             "",
             &opts,
-            &mut platform
+            &platform
         )
         .is_err()
     );
@@ -283,7 +153,7 @@ fn fail_load_elf_badrelo() {
 
 #[test]
 fn fail_load_elf_badsymsize() {
-    let mut platform = LinuxPlatform::new();
+    let platform = LinuxPlatform::new();
     let opts = default_opts();
     assert!(
         elf_loader::read_elf_file(
@@ -291,7 +161,7 @@ fn fail_load_elf_badsymsize() {
             "xdp_redirect_map",
             "",
             &opts,
-            &mut platform
+            &platform
         )
         .is_err()
     );
@@ -303,23 +173,23 @@ fn fail_load_elf_badsymsize() {
 
 #[test]
 fn fail_unmarshal_wronghelper() {
-    let mut platform = LinuxPlatform::new();
+    let platform = LinuxPlatform::new();
     let opts = default_opts();
-    let mut raw_progs = elf_loader::read_elf_file(
-        &path_config::upstream_ebpf_sample_path("build/wronghelper.o"),
+    let raw_progs = elf_loader::read_elf_file(
+        &sample_path("build/wronghelper.o"),
         "xdp",
         "",
         &opts,
-        &mut platform,
+        &platform,
     )
     .expect("Failed to load ELF");
     assert_eq!(raw_progs.len(), 1);
-    let raw_prog = &mut raw_progs[0];
+    let raw_prog = &raw_progs[0];
     let mut notes = Vec::new();
     let inst_seq =
         unmarshal::unmarshal(&raw_prog.prog, &mut notes, &raw_prog.info, &platform, &opts)
             .expect("Expected unmarshal success for wronghelper.o");
-    match Program::from_sequence(&inst_seq, &mut raw_prog.info, &platform, &opts) {
+    match Program::from_sequence(&inst_seq, &raw_prog.info, &platform, &opts) {
         Ok(_) => panic!("Expected CFG validation rejection for wronghelper.o"),
         Err(err) => {
             assert!(
@@ -333,14 +203,14 @@ fn fail_unmarshal_wronghelper() {
 
 #[test]
 fn fail_unmarshal_invalid_lddw() {
-    let mut platform = LinuxPlatform::new();
+    let platform = LinuxPlatform::new();
     let opts = default_opts();
     let raw_progs = elf_loader::read_elf_file(
-        &path_config::upstream_ebpf_sample_path("invalid/invalid-lddw.o"),
+        &sample_path("invalid/invalid-lddw.o"),
         ".text",
         "",
         &opts,
-        &mut platform,
+        &platform,
     )
     .expect("Failed to load ELF");
     assert_eq!(raw_progs.len(), 1);
@@ -2768,44 +2638,11 @@ verify_program_pass!(
 
 #[test]
 fn cilium_examples_uretprobe_bpf_x86_bpfel() {
-    let mut platform = LinuxPlatform::new();
-    let opts = default_opts();
-    let mut raw_progs = elf_loader::read_elf_file(
-        &path_config::upstream_ebpf_sample_path("cilium-examples/uretprobe_bpf_x86_bpfel.o"),
+    let program = load_program(
+        "cilium-examples/uretprobe_bpf_x86_bpfel.o",
         "uretprobe/bash_readline",
-        "",
-        &opts,
-        &mut platform,
-    )
-    .expect("Failed to load ELF");
-    assert_eq!(raw_progs.len(), 1);
-    let raw_prog = &mut raw_progs[0];
-    let mut platform2 = LinuxPlatform::new();
-    platform2.map_descriptors = raw_prog.info.map_descriptors.clone();
-    platform2.set_program_type(&raw_prog.info.program_type);
-    let mut notes = Vec::new();
-    let inst_seq = unmarshal::unmarshal(
-        &raw_prog.prog,
-        &mut notes,
-        &raw_prog.info,
-        &platform2,
-        &opts,
-    )
-    .expect("unmarshal");
-    let program = Program::from_sequence(&inst_seq, &mut raw_prog.info, &platform2, &opts)
-        .expect("build CFG");
-    let ctx = DomainContext {
-        program_info: &raw_prog.info,
-        program: &program,
-        options: &opts,
-        platform: &platform2,
-    };
-    let mut registry = VariableRegistry::new();
-    let result = fwd_analyzer::analyze(&program, &ctx, &mut registry).expect("analysis failed");
-    assert!(
-        !result.failed,
-        "Expected cilium-examples uretprobe_bpf_x86_bpfel.o to pass"
     );
+    assert!(verdict(&program, &default_opts()).expect("refused before the analysis"));
 }
 
 // ============================================================================
@@ -2862,14 +2699,14 @@ macro_rules! verify_section_reject_load {
     ($name:ident, $dir:expr, $file:expr, $section:expr) => {
         #[test]
         fn $name() {
-            let mut platform = LinuxPlatform::new();
+            let platform = LinuxPlatform::new();
             let opts = default_opts();
             let result = elf_loader::read_elf_file(
-                &path_config::upstream_ebpf_sample_path(&format!("{}/{}", $dir, $file)),
+                &sample_path(&format!("{}/{}", $dir, $file)),
                 $section,
                 "",
                 &opts,
-                &mut platform,
+                &platform,
             );
             assert!(
                 result.is_err(),
@@ -5481,9 +5318,9 @@ fn elf_loader_applies_core_relocations() {
         ("tcprtt_bpf_bpfel.o", "fentry/tcp_close"),
         ("tcprtt_sockops_bpf_bpfel.o", "sockops"),
     ] {
-        let mut platform = LinuxPlatform::new();
-        let path = path_config::upstream_ebpf_sample_path(&format!("cilium-examples/{file}"));
-        let progs = elf_loader::read_elf_file(&path, section, "", &default_opts(), &mut platform)
+        let platform = LinuxPlatform::new();
+        let path = sample_path(&format!("cilium-examples/{file}"));
+        let progs = elf_loader::read_elf_file(&path, section, "", &default_opts(), &platform)
             .expect("ELF load should succeed");
         assert_eq!(progs.len(), 1, "{file} {section}");
         assert!(progs[0].core_relocation_count > 0, "{file} {section}");
@@ -5499,10 +5336,10 @@ fn elf_loader_rewrites_ksyms_function_calls_to_call_btf() {
     use prevail::platform::EbpfPlatform;
     use prevail::spec::vm_isa::{INST_CALL_BTF_HELPER, INST_OP_CALL};
 
-    let mut platform = LinuxPlatform::new();
+    let platform = LinuxPlatform::new();
     let opts = default_opts();
-    let path = path_config::upstream_ebpf_sample_path("cilium-ebpf/kfunc-kmod-el.elf");
-    let progs = elf_loader::read_elf_file(&path, "tc", "call_kfunc", &opts, &mut platform)
+    let path = sample_path("cilium-ebpf/kfunc-kmod-el.elf");
+    let progs = elf_loader::read_elf_file(&path, "tc", "call_kfunc", &opts, &platform)
         .expect("ELF load should succeed");
     assert_eq!(progs.len(), 1);
 
@@ -5538,10 +5375,10 @@ fn elf_loader_fails_unresolved_ksyms_function_calls_before_builtin_fallback() {
     // BTF id 21000 has no prototype, so verification rejects).
     // This test validates that loading succeeds (no UnmarshalError) and produces
     // a program with rewritten instructions — the rejection comes from verification.
-    let mut platform = LinuxPlatform::new();
+    let platform = LinuxPlatform::new();
     let opts = default_opts();
-    let path = path_config::upstream_ebpf_sample_path("cilium-ebpf/kfunc-kmod-el.elf");
-    let progs = elf_loader::read_elf_file(&path, "tc", "", &opts, &mut platform)
+    let path = sample_path("cilium-ebpf/kfunc-kmod-el.elf");
+    let progs = elf_loader::read_elf_file(&path, "tc", "", &opts, &platform)
         .expect("ELF load should succeed even though kfunc prototype will fail at verification");
     assert!(!progs.is_empty());
 }
@@ -5550,10 +5387,10 @@ fn elf_loader_fails_unresolved_ksyms_function_calls_before_builtin_fallback() {
 fn elf_loader_ignores_non_function_ksyms_entries() {
     // ksym-el.elf has .ksyms with non-function entries (variables).
     // The loader should handle these without errors.
-    let mut platform = LinuxPlatform::new();
+    let platform = LinuxPlatform::new();
     let opts = default_opts();
-    let path = path_config::upstream_ebpf_sample_path("cilium-ebpf/ksym-el.elf");
-    let progs = elf_loader::read_elf_file(&path, "socket", "ksym_test", &opts, &mut platform)
+    let path = sample_path("cilium-ebpf/ksym-el.elf");
+    let progs = elf_loader::read_elf_file(&path, "socket", "ksym_test", &opts, &platform)
         .expect("ELF load should succeed ignoring non-function .ksyms");
     assert_eq!(progs.len(), 1);
 }

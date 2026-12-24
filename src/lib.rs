@@ -15,3 +15,4 @@ pub mod platform;
 pub mod printing;
 pub mod result;
 pub mod spec;
+pub mod verify;

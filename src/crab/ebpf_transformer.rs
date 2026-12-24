@@ -479,8 +479,7 @@ fn do_load_mapfd(
     registry: &mut VariableRegistry,
 ) -> Result<(), VerificationError> {
     let desc = ctx
-        .platform
-        .get_map_descriptor(mapfd)
+        .map_descriptor(mapfd)
         .ok_or_else(|| VerificationError::new(format!("map_fd {mapfd} not found")))?;
     let map_type = ctx.platform.get_map_type(desc.map_type);
     let dst = reg_pack(dst_reg, registry);
@@ -511,8 +510,7 @@ fn do_load_map_address(
     registry: &mut VariableRegistry,
 ) -> Result<(), VerificationError> {
     let desc = ctx
-        .platform
-        .get_map_descriptor(mapfd)
+        .map_descriptor(mapfd)
         .ok_or_else(|| VerificationError::new(format!("map_fd {mapfd} not found")))?;
     let map_type = ctx.platform.get_map_type(desc.map_type);
     // A map of maps stores map references, which a later lookup is modelled to return as typed map

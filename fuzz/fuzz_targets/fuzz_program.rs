@@ -13,15 +13,12 @@
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 
-use prevail::crab::ebpf_domain::DomainContext;
-use prevail::crab::var_registry::VariableRegistry;
-use prevail::ir::program::Program;
-use prevail::ir::unmarshal::unmarshal;
 use prevail::linux::linux_platform::{LinuxPlatform, UNKNOWN_PROGRAM_TYPE_NAME};
 use prevail::spec::config::EbpfVerifierOptions;
 use prevail::spec::ebpf_base::EbpfCtxDescriptor;
 use prevail::spec::type_descriptors::{EbpfProgramType, ProgramInfo};
 use prevail::spec::vm_isa::EbpfInst;
+use prevail::verify::verify;
 
 /// `'static` context descriptor so each fuzz iteration borrows it without
 /// leaking a fresh allocation (libfuzzer runs the body millions of times).
@@ -65,9 +62,10 @@ fuzz_target!(|input: FuzzInput| {
         })
         .collect();
 
-    let mut info = ProgramInfo {
+    let info = ProgramInfo {
         program_type: EbpfProgramType {
-            name: "fuzz".to_string(),
+            // Not a Linux program type: the program may call what some program type may.
+            name: UNKNOWN_PROGRAM_TYPE_NAME.to_string(),
             ctx_descriptor: Some(&CTX_DESC),
             // Grant what a program type can grant, and let the context be memory: a refusal ends
             // the run before it gets to the rest of the program.
@@ -80,33 +78,10 @@ fuzz_target!(|input: FuzzInput| {
         ..ProgramInfo::default()
     };
 
-    let mut platform = LinuxPlatform::new();
-    platform.set_program_type(&EbpfProgramType {
-        name: UNKNOWN_PROGRAM_TYPE_NAME.to_string(),
-        ..info.program_type.clone()
-    });
+    let platform = LinuxPlatform::new();
     let mut opts = EbpfVerifierOptions::default();
     opts.runtime.strict = input.strict;
     opts.runtime.check_for_termination = input.termination;
 
-    let mut notes = Vec::new();
-    let inst_seq = match unmarshal(&insts, &mut notes, &info, &platform, &opts) {
-        Ok(seq) => seq,
-        Err(_) => return,
-    };
-
-    let program = match Program::from_sequence(&inst_seq, &mut info, &platform, &opts) {
-        Ok(prog) => prog,
-        Err(_) => return,
-    };
-
-    let ctx = DomainContext {
-        program_info: &info,
-        program: &program,
-        options: &opts,
-        platform: &platform,
-    };
-
-    let mut registry = VariableRegistry::new();
-    let _ = prevail::fwd_analyzer::analyze(&program, &ctx, &mut registry);
+    let _ = verify(&insts, &info, &platform, &opts);
 });

@@ -10,15 +10,13 @@ use clap::builder::PossibleValuesParser;
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser};
 
-use prevail::crab::ebpf_domain::DomainContext;
-use prevail::crab::var_registry::VariableRegistry;
 use prevail::elf_loader;
-use prevail::fwd_analyzer;
 use prevail::ir::program::Program;
-use prevail::ir::unmarshal;
+use prevail::ir::unmarshal::unmarshal;
 use prevail::linux::linux_platform::LinuxPlatform;
 use prevail::spec::config::{EbpfRuntimeConfig, EbpfVerifierOptions, VerbosityOptions};
 use prevail::spec::type_descriptors::RawProgram;
+use prevail::verify::Analysis;
 
 use prevail::linux::linux_platform::conformance_groups as conformance;
 
@@ -387,11 +385,11 @@ fn main() -> ExitCode {
     };
 
     let mut load_error: Option<String> = None;
-    let mut raw_progs = if !cli.list {
+    let raw_progs = if !cli.list {
         match elf.get_programs(
             section.as_deref().unwrap_or(""),
             function.as_deref().unwrap_or(""),
-            &mut rust_platform,
+            &rust_platform,
         ) {
             Ok(progs) => progs,
             Err(e) => {
@@ -413,7 +411,7 @@ fn main() -> ExitCode {
         if !cli.list {
             println!("available programs:");
         }
-        let programs = match elf.list_programs(&mut rust_platform) {
+        let programs = match elf.list_programs(&rust_platform) {
             Ok(programs) => programs,
             Err(e) => {
                 eprintln!("error listing programs: {e}");
@@ -437,23 +435,12 @@ fn main() -> ExitCode {
         };
     }
 
-    // Use the single program. Mutable borrow so Program::from_sequence (which
-    // writes callback-target sets back into ProgramInfo) can take `&mut info`.
-    let raw_prog = &mut raw_progs[0];
+    let raw_prog = &raw_progs[0];
+    let info = &raw_prog.info;
 
-    // Copy map descriptors and context descriptor to the platform for analysis.
-    rust_platform.map_descriptors = raw_prog.info.map_descriptors.clone();
-    rust_platform.set_program_type(&raw_prog.info.program_type);
-
-    // Unmarshal instructions using the Rust unmarshaller.
+    // The stages of `verify`, one by one for the options that print what lies between them.
     let mut notes = Vec::new();
-    let inst_seq = match unmarshal::unmarshal(
-        &raw_prog.prog,
-        &mut notes,
-        &raw_prog.info,
-        &rust_platform,
-        &opts,
-    ) {
+    let inst_seq = match unmarshal(&raw_prog.prog, &mut notes, info, &rust_platform, &opts) {
         Ok(seq) => seq,
         Err(e) => {
             println!("unmarshaling error at {e}\n");
@@ -477,7 +464,7 @@ fn main() -> ExitCode {
         };
         if let Err(e) = prevail::printing::print_instruction_seq(&inst_seq, &mut *out, None, false)
             .and_then(|()| {
-                prevail::printing::print_map_descriptors(&raw_prog.info.map_descriptors, &mut *out)
+                prevail::printing::print_map_descriptors(&info.map_descriptors, &mut *out)
             })
         {
             eprintln!("error writing asm: {e}");
@@ -485,17 +472,13 @@ fn main() -> ExitCode {
         }
     }
 
-    // Build CFG in Rust. `from_sequence` mutates `raw_prog.info` to stash
-    // callback-target sets; rebind `info` read-only once that returns.
-    let program = match Program::from_sequence(&inst_seq, &mut raw_prog.info, &rust_platform, &opts)
-    {
+    let program = match Program::from_sequence(&inst_seq, info, &rust_platform, &opts) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::from(1);
         }
     };
-    let info = &raw_prog.info;
 
     // Optional DOT output (before --cfg early exit, matching C++ order).
     if let Some(ref dot_file) = cli.dot_file
@@ -515,16 +498,8 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let ctx = DomainContext {
-        program_info: info,
-        program: &program,
-        options: &opts,
-        platform: &rust_platform,
-    };
-
-    let mut registry = VariableRegistry::new();
-    let result = match fwd_analyzer::analyze(&program, &ctx, &mut registry) {
-        Ok(result) => result,
+    let mut analysis = match Analysis::run(program, info, &rust_platform, &opts) {
+        Ok(analysis) => analysis,
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::FAILURE;
@@ -533,35 +508,30 @@ fn main() -> ExitCode {
 
     if !cli.quiet {
         if opts.verbosity_opts.print_invariants {
-            if result.failed && !cli.failure_slice {
-                let slices = result.compute_failure_slices(
-                    &program,
-                    &ctx,
-                    &mut registry,
-                    prevail::result::SliceParams::default(),
-                );
+            if !analysis.passed() && !cli.failure_slice {
+                let slices = analysis.failure_slices(prevail::result::SliceParams::default());
                 let _ = prevail::printing::print_failure_slices(
                     &mut std::io::stdout(),
-                    &program,
+                    &analysis.program,
                     info,
                     &opts.verbosity_opts,
-                    &result,
-                    &registry,
+                    &analysis.result,
+                    &analysis.registry,
                     &slices,
                 );
             } else {
                 let _ = prevail::printing::print_invariants(
                     &mut std::io::stdout(),
-                    &program,
+                    &analysis.program,
                     info,
                     &opts.verbosity_opts,
-                    &result,
-                    &registry,
+                    &analysis.result,
+                    &analysis.registry,
                 );
             }
         }
         if opts.verbosity_opts.print_failures
-            && let Some(ref error) = result.find_first_error()
+            && let Some(ref error) = analysis.result.find_first_error()
         {
             let _ = prevail::printing::print_error(
                 &mut std::io::stdout(),
@@ -570,27 +540,27 @@ fn main() -> ExitCode {
                 &opts.verbosity_opts,
             );
         }
-        if cli.failure_slice && result.failed {
+        if cli.failure_slice && !analysis.passed() {
             let slice_params = prevail::result::SliceParams {
                 max_steps: cli.failure_slice_depth,
                 max_slices: 1,
             };
-            let slices = result.compute_failure_slices(&program, &ctx, &mut registry, slice_params);
+            let slices = analysis.failure_slices(slice_params);
             let _ = prevail::printing::print_failure_slices(
                 &mut std::io::stdout(),
-                &program,
+                &analysis.program,
                 info,
                 &opts.verbosity_opts,
-                &result,
-                &registry,
+                &analysis.result,
+                &analysis.registry,
                 &slices,
             );
-        } else if cli.failure_slice && !result.failed {
+        } else if cli.failure_slice && analysis.passed() {
             println!("Program passed verification; no failure slices to display.");
         }
     }
 
-    let pass = !result.failed;
+    let pass = analysis.passed();
     let label = program_label(raw_prog);
 
     if !cli.quiet {
@@ -599,7 +569,7 @@ fn main() -> ExitCode {
             if check_for_termination {
                 print!(
                     " (terminates within {} loop iterations)",
-                    result.max_loop_count
+                    analysis.result.max_loop_count
                 );
             }
             println!();
@@ -610,7 +580,7 @@ fn main() -> ExitCode {
                 && !opts.verbosity_opts.print_failures
                 && !cli.failure_slice
             {
-                if let Some(ref error) = result.find_first_error() {
+                if let Some(ref error) = analysis.result.find_first_error() {
                     let _ = prevail::printing::print_error(
                         &mut std::io::stdout(),
                         error,

@@ -606,7 +606,8 @@ impl<'a> EbpfChecker<'a> {
         if let Some(sn) = src_interval.singleton()
             && let Some(imm) = sn.to_i32()
         {
-            if !self.ctx.platform.is_helper_usable(imm) {
+            let program_type = &self.ctx.program_info.program_type;
+            if !self.ctx.platform.is_helper_usable(imm, program_type) {
                 return self.throw_fail(&format!("invalid helper function id {imm}"));
             }
             // Check sub assertions for call arguments
@@ -945,7 +946,7 @@ impl<'a> EbpfChecker<'a> {
         };
         let mut result: Option<Interval> = None;
         for map_fd in start_fd..=end_fd {
-            let Some(map) = self.ctx.platform.get_map_descriptor(map_fd) else {
+            let Some(map) = self.ctx.map_descriptor(map_fd) else {
                 return Some(Interval::top());
             };
             if self.ctx.platform.get_map_type(map.map_type).is_array {
@@ -1145,7 +1146,7 @@ impl<'a> EbpfChecker<'a> {
             return self.throw_fail(&format!("map type is not known for {}", s.helper_name));
         };
         for map_fd in start_fd..=end_fd {
-            let Some(map) = self.ctx.platform.get_map_descriptor(map_fd) else {
+            let Some(map) = self.ctx.map_descriptor(map_fd) else {
                 return self.throw_fail(&format!("map type is not known for {}", s.helper_name));
             };
             if s.modifies_map && map.program_access == EbpfMapAccess::ReadOnly {

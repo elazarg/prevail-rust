@@ -11,10 +11,10 @@ fuzz_target!(|data: &[u8]| {
     if data.len() > 1_048_576 {
         return;
     }
-    let mut platform = LinuxPlatform::new();
+    let platform = LinuxPlatform::new();
     let opts = EbpfVerifierOptions {
         mock_map_fds: true,
         ..EbpfVerifierOptions::default()
     };
-    let _ = read_elf(data, "fuzz.o", "", "", &opts, &mut platform);
+    let _ = read_elf(data, "fuzz.o", "", "", &opts, &platform);
 });

@@ -7,8 +7,6 @@
 //! program-type table, map-type table, map parsing, and the assembled
 //! `EbpfPlatform` implementation.
 
-use std::sync::Arc;
-
 use std::rc::Rc;
 
 use crate::elf_loader::{UnmarshalError, map_flags_to_program_access};
@@ -983,12 +981,6 @@ fn legacy_inner_map_indices(
     Ok(result)
 }
 
-/// Stub for `find_map_descriptor` (defined in `elf_loader.cpp`).
-/// Searches the map descriptor list for a map with the given fd.
-fn find_map_descriptor(map_descriptors: &[EbpfMapDescriptor], map_fd: i32) -> Option<usize> {
-    map_descriptors.iter().position(|m| m.original_fd == map_fd)
-}
-
 // ── parse_maps_section_linux ───────────────────────────────────────
 
 /// Parse legacy map records from the raw "maps" section data.
@@ -1008,10 +1000,10 @@ fn parse_maps_section_linux(
     let mapdefs: Vec<BpfLoadMapDef> = records.iter().map(|r| parse_map_def_record(r)).collect();
     let inner_map_indices = legacy_inner_map_indices(&records, record_size, map_descriptors.len())?;
 
-    // The fd is the only identity a map has in the analysis (get_map_descriptor_linux returns the
-    // first descriptor carrying it), so every definition gets its own mock fd even when its shape
-    // matches an earlier one: maps of the same shape can still differ in type, inner map and
-    // address.
+    // The fd is the only identity a map has in the analysis (`EbpfPlatform::get_map_descriptor`
+    // returns the first descriptor carrying it), so every definition gets its own mock fd even when
+    // its shape matches an earlier one: maps of the same shape can still differ in type, inner map
+    // and address.
     // +1 so 0 is the null FD.
     let types: Vec<u32> = mapdefs.iter().map(|s| s.map_type).collect();
     let mock_fds = mock_map_fds_by_type(&types, map_descriptors.len() as i32 + 1);
@@ -1111,63 +1103,21 @@ fn create_map_linux(map_type_id: u32, key_size: u32, value_size: u32, _max_entri
     }
 }
 
-// ── get_map_descriptor_linux ───────────────────────────────────────
-
-/// Look up a map descriptor by its file descriptor.
-///
-/// Returns a reference to the descriptor, or an error if not found.
-fn get_map_descriptor_linux(
-    map_descriptors: &[EbpfMapDescriptor],
-    map_fd: i32,
-) -> Result<&EbpfMapDescriptor, UnmarshalError> {
-    // First check if we already have the map descriptor cached.
-    if let Some(idx) = find_map_descriptor(map_descriptors, map_fd) {
-        return Ok(&map_descriptors[idx]);
-    }
-
-    // This fd was not created from the maps section of an ELF file,
-    // but it may be an fd created by an app before calling the verifier.
-    // In this case, we would like to query the map descriptor info
-    // (key size, value size) from the execution context, but this is
-    // not yet supported on Linux.
-    Err(UnmarshalError(format!("map_fd {map_fd} not found")))
-}
-
 // ── LinuxPlatform: EbpfPlatform implementation ─────────────────────
 
 /// The Linux eBPF platform.
 ///
-/// Mirrors C++ `g_ebpf_platform_linux`.  Holds the map descriptor state that
-/// the C++ code kept in the global `thread_local_program_info`.
+/// Mirrors C++ `g_ebpf_platform_linux`.
 pub struct LinuxPlatform {
-    /// Map descriptors accumulated during ELF loading.
-    pub map_descriptors: Arc<Vec<EbpfMapDescriptor>>,
     /// Conformance groups bitmask.
     pub conformance_groups: u32,
-    /// Context descriptor for the current program type.
-    /// Set from `ProgramInfo.program_type.ctx_descriptor` before analysis.
-    pub ctx_descriptor: Option<&'static EbpfCtxDescriptor>,
-    /// Program type name for helper availability gating when context alone is ambiguous.
-    pub program_type_name: Option<String>,
-    /// Whether the current program runs in sleepable context (gates `might_sleep` helpers).
-    pub is_sleepable: bool,
 }
 
 impl LinuxPlatform {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            map_descriptors: Arc::default(),
             conformance_groups: conformance_groups::DEFAULT_GROUPS | conformance_groups::PACKET,
-            ctx_descriptor: None,
-            program_type_name: None,
-            is_sleepable: false,
         }
-    }
-
-    pub fn set_program_type(&mut self, program_type: &EbpfProgramType) {
-        self.ctx_descriptor = program_type.ctx_descriptor;
-        self.program_type_name = Some(program_type.name.clone());
-        self.is_sleepable = program_type.is_sleepable;
     }
 }
 
@@ -1190,13 +1140,8 @@ impl EbpfPlatform for LinuxPlatform {
         spec_prototypes::try_get_helper_prototype(n)
     }
 
-    fn is_helper_usable(&self, n: i32) -> bool {
-        spec_prototypes::is_helper_usable(
-            n,
-            self.ctx_descriptor,
-            self.program_type_name.as_deref(),
-            self.is_sleepable,
-        )
+    fn is_helper_usable(&self, n: i32, program_type: &EbpfProgramType) -> bool {
+        spec_prototypes::is_helper_usable(n, program_type)
     }
 
     fn resolve_ksym_btf_id(&self, name: &str) -> Option<KsymBtfId> {
@@ -1405,7 +1350,7 @@ impl EbpfPlatform for LinuxPlatform {
     }
 
     fn parse_maps_section(
-        &mut self,
+        &self,
         descriptors: &mut Vec<EbpfMapDescriptor>,
         data: &[u8],
         record_size: usize,
@@ -1420,10 +1365,6 @@ impl EbpfPlatform for LinuxPlatform {
         descriptors: &mut Vec<EbpfMapDescriptor>,
     ) -> Result<(), UnmarshalError> {
         resolve_inner_map_references_linux(descriptors)
-    }
-
-    fn get_map_descriptor(&self, map_fd: i32) -> Option<&EbpfMapDescriptor> {
-        get_map_descriptor_linux(&self.map_descriptors, map_fd).ok()
     }
 
     fn get_map_type(&self, platform_specific_type: u32) -> EbpfMapType {
@@ -1461,18 +1402,12 @@ mod tests {
 
     #[test]
     fn test_socket_cookie_helper_is_not_fully_context_agnostic() {
-        let mut platform = LinuxPlatform::new();
-
+        let platform = LinuxPlatform::new();
         let cgroup_sock_addr = get_program_type_linux("cgroup/connect4", "");
-        platform.set_program_type(&cgroup_sock_addr);
-        assert!(platform.is_helper_usable(46)); // get_socket_cookie
-
         let xdp = get_program_type_linux("xdp", "");
-        platform.set_program_type(&xdp);
-        assert!(!platform.is_helper_usable(46));
-
-        platform.set_program_type(&cgroup_sock_addr);
-        assert!(!platform.is_helper_usable(47)); // get_socket_uid remains skb-only
+        assert!(platform.is_helper_usable(46, &cgroup_sock_addr)); // get_socket_cookie
+        assert!(!platform.is_helper_usable(46, &xdp));
+        assert!(!platform.is_helper_usable(47, &cgroup_sock_addr)); // get_socket_uid is skb-only
     }
 
     #[test]

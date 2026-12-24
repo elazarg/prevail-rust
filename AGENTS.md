@@ -22,6 +22,7 @@
 - `src/cfg/` — Label, Cfg, BasicBlock, WTO (Bourdoncle weak topological ordering).
 - `src/crab/` — Abstract domain stack: SplitDBM, zone/finite/type domains, array domain, eBPF domain/transformer/checker.
 - `src/elf_loader.rs`, `src/elf_loader/` — ELF loader using the `object` crate; its modules follow `src/io/` upstream.
+- `src/verify.rs` — Verifies one program: decode, build the control-flow graph, analyze.
 - `src/fwd_analyzer.rs` — Forward fixpoint iterator.
 - `src/ir/` — Instruction representation, parse, unmarshal, assertions, assembler (and a test-only marshal).
 - `src/linux/` — LinuxPlatform, BPF helper prototypes, type descriptors.

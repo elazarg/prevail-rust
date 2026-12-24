@@ -14,7 +14,7 @@
 //! - `observe`: observation consistency/entailment checks (optional)
 //! - `expected-exception`: expected parse-time exception message (optional)
 
-mod path_config;
+mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -22,15 +22,12 @@ use std::sync::Arc;
 use serde::Deserialize;
 
 use prevail::cfg::label::Label;
-use prevail::crab::ebpf_domain::DomainContext;
 use prevail::crab::string_constraints::{BOTTOM_LINE, StringInvariant};
-use prevail::crab::var_registry::VariableRegistry;
 use prevail::elf_loader::UnmarshalError;
-use prevail::fwd_analyzer;
 use prevail::ir::parse::parse_instruction_with_platform;
 use prevail::ir::program::Program;
 use prevail::ir::syntax::{Instruction, InstructionSeq};
-use prevail::linux::linux_platform::{LinuxPlatform, UNKNOWN_PROGRAM_TYPE_NAME};
+use prevail::linux::linux_platform::LinuxPlatform;
 use prevail::linux::spec_prototypes::HelperPrototype;
 use prevail::platform::EbpfPlatform;
 use prevail::result::{InvariantPoint, ObservationCheckMode};
@@ -40,6 +37,7 @@ use prevail::spec::type_descriptors::{
     EbpfMapAccess, EbpfMapDescriptor, EbpfMapType, EbpfProgramType, ProgramInfo,
 };
 use prevail::spec::vm_isa::R10_STACK_POINTER;
+use prevail::verify::Analysis;
 
 // ============================================================================
 // Test platform
@@ -61,16 +59,8 @@ static TEST_CTX: EbpfCtxDescriptor = EbpfCtxDescriptor {
 
 impl TestPlatform {
     fn new() -> Self {
-        // A test case declares its own context and names no Linux program type. To the Linux helper
-        // tables it is a program of unknown type, which may call what some program type may.
-        let mut linux = LinuxPlatform::new();
-        linux.set_program_type(&EbpfProgramType {
-            name: UNKNOWN_PROGRAM_TYPE_NAME.to_string(),
-            ctx_descriptor: Some(&TEST_CTX),
-            ..Default::default()
-        });
         TestPlatform {
-            linux,
+            linux: LinuxPlatform::new(),
             test_map: EbpfMapDescriptor {
                 key_size: 4, // sizeof(uint32_t)
                 value_size: 4,
@@ -91,8 +81,8 @@ impl EbpfPlatform for TestPlatform {
     fn try_get_helper_prototype(&self, n: i32) -> Option<&HelperPrototype> {
         self.linux.try_get_helper_prototype(n)
     }
-    fn is_helper_usable(&self, n: i32) -> bool {
-        self.linux.is_helper_usable(n)
+    fn is_helper_usable(&self, n: i32, program_type: &EbpfProgramType) -> bool {
+        self.linux.is_helper_usable(n, program_type)
     }
     fn resolve_kfunc_call(
         &self,
@@ -106,7 +96,7 @@ impl EbpfPlatform for TestPlatform {
         0
     }
     fn parse_maps_section(
-        &mut self,
+        &self,
         _descriptors: &mut Vec<EbpfMapDescriptor>,
         _data: &[u8],
         _record_size: usize,
@@ -123,7 +113,12 @@ impl EbpfPlatform for TestPlatform {
         Ok(())
         // no-op
     }
-    fn get_map_descriptor(&self, _map_fd: i32) -> Option<&EbpfMapDescriptor> {
+    /// Every map that a test case names is the same one.
+    fn get_map_descriptor<'a>(
+        &'a self,
+        _map_fd: i32,
+        _info: &'a ProgramInfo,
+    ) -> Option<&'a EbpfMapDescriptor> {
         Some(&self.test_map)
     }
     fn get_map_type(&self, platform_specific_type: u32) -> EbpfMapType {
@@ -514,7 +509,7 @@ fn load_suite(path: &str, platform: &dyn EbpfPlatform) -> Vec<TestCase> {
 }
 
 fn upstream_yaml_path(file_name: &str) -> String {
-    path_config::upstream_test_data_path(file_name)
+    common::upstream_test_data_path(file_name)
 }
 
 // ============================================================================
@@ -562,79 +557,59 @@ fn run_test_case(test_case: &TestCase, platform: &TestPlatform) -> Option<Failur
         });
     }
 
-    // Build context
-    let program_type = EbpfProgramType {
-        name: test_case.name.clone(),
-        ctx_descriptor: Some(&TEST_CTX),
-        platform_specific_data: 0,
-        section_prefixes: vec![],
-        is_privileged: false,
-        is_sleepable: false,
-        ctx_writable: true,
-        legacy_packet_access: true,
-        packet_writable: true,
-        ..Default::default()
-    };
-    let mut info = ProgramInfo {
-        program_type,
+    let info = ProgramInfo {
         map_descriptors: Arc::new(vec![platform.test_map.clone()]),
-        runs_ctx_access_as_written: platform.runs_ctx_access_as_written(),
-        ..ProgramInfo::default()
+        ..common::info_with_ctx(&TEST_CTX)
     };
-
-    let mut registry = VariableRegistry::new();
-    let options = test_case.options;
+    let options = &test_case.options;
 
     // Build program from instruction sequence
-    let prog =
-        match Program::from_sequence(&test_case.instruction_seq, &mut info, platform, &options) {
-            Ok(p) => p,
-            Err(e) => {
-                // InvalidControlFlow — check if expected
-                let actual_messages: BTreeSet<String> = [e.to_string()].into_iter().collect();
-                if test_case.expected_post == StringInvariant::top()
-                    && actual_messages == test_case.expected_messages
-                {
-                    return None;
-                }
-                return Some(Failure {
-                    unexpected_props: BTreeSet::new(),
-                    unseen_props: BTreeSet::new(),
-                    unexpected_msgs: actual_messages
-                        .difference(&test_case.expected_messages)
-                        .cloned()
-                        .collect(),
-                    unseen_msgs: test_case
-                        .expected_messages
-                        .difference(&actual_messages)
-                        .cloned()
-                        .collect(),
-                    actual_props: BTreeSet::new(),
-                    expected_props: BTreeSet::new(),
-                });
+    let prog = match Program::from_sequence(&test_case.instruction_seq, &info, platform, options) {
+        Ok(p) => p,
+        Err(e) => {
+            // InvalidControlFlow — check if expected
+            let actual_messages: BTreeSet<String> = [e.to_string()].into_iter().collect();
+            if test_case.expected_post == StringInvariant::top()
+                && actual_messages == test_case.expected_messages
+            {
+                return None;
             }
-        };
-
-    let ctx = DomainContext {
-        program_info: &info,
-        program: &prog,
-        options: &options,
-        platform,
+            return Some(Failure {
+                unexpected_props: BTreeSet::new(),
+                unseen_props: BTreeSet::new(),
+                unexpected_msgs: actual_messages
+                    .difference(&test_case.expected_messages)
+                    .cloned()
+                    .collect(),
+                unseen_msgs: test_case
+                    .expected_messages
+                    .difference(&actual_messages)
+                    .cloned()
+                    .collect(),
+                actual_props: BTreeSet::new(),
+                expected_props: BTreeSet::new(),
+            });
+        }
     };
 
     let entry = with_default_shared_access(&test_case.pre);
-    let result = fwd_analyzer::analyze_with_entry(&prog, &entry, &ctx, &mut registry)
+    let mut analysis = Analysis::run_from(prog, &entry, &info, platform, options)
         .expect("Program::from_sequence has accepted the loop nesting");
 
     // Collect actual post-invariant
-    let actual_post = result.invariant_at(&Label::exit(), &registry);
+    let actual_post = analysis
+        .result
+        .invariant_at(&Label::exit(), &analysis.registry);
 
     // Collect actual messages
     let mut actual_messages = BTreeSet::new();
-    if let Some(error) = result.find_first_error() {
+    if let Some(error) = analysis.result.find_first_error() {
         actual_messages.insert(error.to_string());
     }
-    for (_label, msgs) in result.find_unreachable(prog.instructions()) {
+    for (_label, msgs) in analysis
+        .result
+        .find_unreachable(analysis.program.instructions())
+    {
         for msg in msgs {
             actual_messages.insert(msg);
         }
@@ -642,13 +617,11 @@ fn run_test_case(test_case: &TestCase, platform: &TestPlatform) -> Option<Failur
 
     // Evaluate observation checks.
     for obs in &test_case.observations {
-        let check = result.check_observation_at_label(
+        let check = analysis.check_observation(
             &obs.label,
             obs.point,
             &with_default_shared_access(&obs.constraints),
             obs.mode,
-            &ctx,
-            &mut registry,
         );
         if !check.ok {
             actual_messages.insert(format!(

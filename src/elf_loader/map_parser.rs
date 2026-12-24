@@ -333,7 +333,7 @@ fn legacy_map_record_size(
 /// Parse legacy map sections ("maps", "maps/*").
 fn parse_map_sections(
     elf: &Elf<'_>,
-    platform: &mut dyn EbpfPlatform,
+    platform: &dyn EbpfPlatform,
     options: &EbpfVerifierOptions,
 ) -> Result<ElfGlobalData, UnmarshalError> {
     let mut global = ElfGlobalData::default();
@@ -406,7 +406,7 @@ fn create_global_variable_maps(elf: &Elf<'_>) -> Result<ElfGlobalData, Unmarshal
 
 pub(super) fn extract_global_data(
     elf: &Elf<'_>,
-    platform: &mut dyn EbpfPlatform,
+    platform: &dyn EbpfPlatform,
     options: &EbpfVerifierOptions,
 ) -> Result<ElfGlobalData, UnmarshalError> {
     let btf_section = elf.section_by_name(".BTF");

@@ -13,6 +13,7 @@ use crate::linux::spec_type_descriptors::{
     XDP_MD,
 };
 use crate::spec::ebpf_base::{EbpfArgumentType, EbpfCtxDescriptor, EbpfReturnType};
+use crate::spec::type_descriptors::EbpfProgramType;
 
 // ── Short aliases for readability ──────────────────────────────────
 //
@@ -2258,10 +2259,7 @@ const HELPERS_OF_SEVERAL_SIGNATURES: HelperSet = HelperSet::of(&[
 
 /// Whether Linux offers the helper to programs of the type, bound to the function that the helper's
 /// prototype row describes. A program type that the table does not name is offered nothing.
-fn is_helper_offered_to(id: i32, program_type_name: Option<&str>) -> bool {
-    let Some(program_type_name) = program_type_name else {
-        return false;
-    };
+fn is_helper_offered_to(id: i32, program_type_name: &str) -> bool {
     // A section whose name names no program type: what the program will be loaded as is not known, so
     // neither is what it will be offered. It may call what some program type may, except where the id
     // stands for functions of different signatures: there the program type decides what the first
@@ -2277,24 +2275,15 @@ fn is_helper_offered_to(id: i32, program_type_name: Option<&str>) -> bool {
         .is_some_and(|(_, helpers)| helpers.contains(id))
 }
 
-/// Check whether helper `n` is usable in the current program context.
+/// Whether a program of type `program_type` may call helper `n`.
 ///
-/// A helper is *not* usable when:
+/// It may not when:
 /// - `n` is out of the valid range,
 /// - it is explicitly marked `unsupported`,
 /// - Linux does not offer it to the program type,
 /// - it may sleep and the program may not, or
-/// - it requires a specific context descriptor that is not the program's.
-///
-/// `program_context` is the context descriptor of the program type being
-/// verified.  If null, context-dependent helpers are rejected.
-///
-pub fn is_helper_usable(
-    n: i32,
-    program_context: Option<&EbpfCtxDescriptor>,
-    program_type_name: Option<&str>,
-    is_sleepable: bool,
-) -> bool {
+/// - it requires a specific context descriptor that is not the program type's.
+pub fn is_helper_usable(n: i32, program_type: &EbpfProgramType) -> bool {
     if n < 0 || n >= PROTOTYPES.len() as i32 {
         return false;
     }
@@ -2306,12 +2295,12 @@ pub fn is_helper_usable(
     }
 
     // The program type must be one that Linux offers the helper to.
-    if !is_helper_offered_to(n, program_type_name) {
+    if !is_helper_offered_to(n, &program_type.name) {
         return false;
     }
 
     // Sleepable helpers are only usable in sleepable programs.
-    if proto.might_sleep && !is_sleepable {
+    if proto.might_sleep && !program_type.is_sleepable {
         return false;
     }
 
@@ -2320,7 +2309,7 @@ pub fn is_helper_usable(
     // `SK_BUFF_NO_META` is the same `__sk_buff` struct as `SK_BUFF` without the tc-only data_meta
     // pointer, so `__sk_buff` helpers accept both.
     if let Some(required_ctx) = proto.ctx_descriptor {
-        let Some(program_ctx) = program_context else {
+        let Some(program_ctx) = program_type.ctx_descriptor else {
             return false;
         };
         let hook_ctx = if std::ptr::eq(program_ctx, &raw const SK_BUFF_NO_META) {
@@ -2420,89 +2409,89 @@ mod tests {
         assert!(PROTOTYPES[209].unsupported);
     }
 
+    fn usable(
+        id: i32,
+        ctx_descriptor: Option<&'static EbpfCtxDescriptor>,
+        name: &str,
+        is_sleepable: bool,
+    ) -> bool {
+        let program_type = EbpfProgramType {
+            name: name.to_string(),
+            ctx_descriptor,
+            is_sleepable,
+            ..Default::default()
+        };
+        is_helper_usable(id, &program_type)
+    }
+
     #[test]
     fn test_is_helper_usable_out_of_range() {
-        assert!(!is_helper_usable(-1, None, None, false));
-        assert!(!is_helper_usable(212, None, None, false));
-        assert!(!is_helper_usable(i32::MAX, None, None, false));
+        assert!(!usable(-1, None, "", false));
+        assert!(!usable(212, None, "", false));
+        assert!(!usable(i32::MAX, None, "", false));
     }
 
     #[test]
     fn test_is_helper_usable_unsupported() {
         // dynptr_from_mem (197) is explicitly unsupported
-        assert!(!is_helper_usable(197, None, None, false));
+        assert!(!usable(197, None, "", false));
     }
 
     #[test]
     fn test_is_helper_usable_no_context_required() {
         // get_prandom_u32 (7) has no context requirement, should be usable
-        assert!(is_helper_usable(7, None, Some("xdp"), false));
+        assert!(usable(7, None, "xdp", false));
         // A program type that the table does not name is offered nothing.
-        assert!(!is_helper_usable(7, None, Some("no_such_type"), false));
-        assert!(!is_helper_usable(7, None, None, false));
+        assert!(!usable(7, None, "no_such_type", false));
+        assert!(!usable(7, None, "", false));
     }
 
     #[test]
     fn test_is_helper_usable_context_match() {
         // skb_store_bytes (9) requires SK_BUFF context
-        let tc = Some("sched_cls");
-        assert!(is_helper_usable(9, Some(&SK_BUFF), tc, false));
+        let tc = "sched_cls";
+        assert!(usable(9, Some(&SK_BUFF), tc, false));
         // The same struct without data_meta.
-        assert!(is_helper_usable(9, Some(&SK_BUFF_NO_META), tc, false));
+        assert!(usable(9, Some(&SK_BUFF_NO_META), tc, false));
         // Should fail with XDP context
-        assert!(!is_helper_usable(9, Some(&XDP_MD), tc, false));
+        assert!(!usable(9, Some(&XDP_MD), tc, false));
         // Should fail with null context
-        assert!(!is_helper_usable(9, None, tc, false));
+        assert!(!usable(9, None, tc, false));
     }
 
     #[test]
     fn test_is_helper_usable_context_is_matched_by_identity() {
         // get_func_arg (183) reads the words around the argument array, which only a trampoline
         // lays out. A raw tracepoint's context has a descriptor of the same value.
-        let tracing = Some("tracing");
+        let tracing = "tracing";
         assert_eq!(TRACING_DESCR, RAW_TRACEPOINT_DESCR);
-        assert!(is_helper_usable(183, Some(&TRACING_DESCR), tracing, false));
-        assert!(!is_helper_usable(
-            183,
-            Some(&RAW_TRACEPOINT_DESCR),
-            tracing,
-            false
-        ));
+        assert!(usable(183, Some(&TRACING_DESCR), tracing, false));
+        assert!(!usable(183, Some(&RAW_TRACEPOINT_DESCR), tracing, false));
     }
 
     #[test]
     fn test_unknown_program_type_may_call_what_some_type_may() {
-        let unknown = Some(UNKNOWN_PROGRAM_TYPE_NAME);
-        assert!(is_helper_usable(9, Some(&SK_BUFF_NO_META), unknown, false));
+        let unknown = UNKNOWN_PROGRAM_TYPE_NAME;
+        assert!(usable(9, Some(&SK_BUFF_NO_META), unknown, false));
         // get_socket_cookie (46) stands for functions of different signatures.
-        assert!(!is_helper_usable(
-            46,
-            Some(&SK_BUFF_NO_META),
-            unknown,
-            false
-        ));
+        assert!(!usable(46, Some(&SK_BUFF_NO_META), unknown, false));
     }
 
     #[test]
     fn test_socket_cookie_program_type_gating() {
-        assert!(is_helper_usable(
-            46,
-            Some(&SK_BUFF),
-            Some("socket_filter"),
-            false
-        ));
-        assert!(is_helper_usable(
+        assert!(usable(46, Some(&SK_BUFF), "socket_filter", false));
+        assert!(usable(
             46,
             Some(&SOCK_ADDR_DESCR),
-            Some("cgroup_sock_addr"),
+            "cgroup_sock_addr",
             false
         ));
-        assert!(!is_helper_usable(46, Some(&XDP_MD), Some("xdp"), false));
-        assert!(!is_helper_usable(46, Some(&SK_BUFF), None, false));
-        assert!(!is_helper_usable(
+        assert!(!usable(46, Some(&XDP_MD), "xdp", false));
+        assert!(!usable(46, Some(&SK_BUFF), "", false));
+        assert!(!usable(
             47,
             Some(&SOCK_ADDR_DESCR),
-            Some("cgroup_sock_addr"),
+            "cgroup_sock_addr",
             false
         ));
     }
@@ -2517,7 +2506,7 @@ mod tests {
                 "helper {id} should be marked might_sleep"
             );
             assert!(
-                !is_helper_usable(id, None, Some("tracing"), false),
+                !usable(id, None, "tracing", false),
                 "might_sleep helper {id} must be rejected in non-sleepable program"
             );
             let program_type = if matches!(id, 161 | 193) {
@@ -2526,7 +2515,7 @@ mod tests {
                 "tracing"
             };
             assert!(
-                is_helper_usable(id, None, Some(program_type), true),
+                usable(id, None, program_type, true),
                 "might_sleep helper {id} must be allowed in sleepable program"
             );
         }

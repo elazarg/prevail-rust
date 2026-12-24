@@ -184,7 +184,7 @@ impl ElfObject {
 
     /// Fill the cache entry of every section. Programs may call into other sections, so loading one section
     /// means reading the whole file: that is done once per object rather than once per section.
-    fn read_sections(&mut self, platform: &mut dyn EbpfPlatform) {
+    fn read_sections(&mut self, platform: &dyn EbpfPlatform) {
         if self.sections_read {
             return;
         }
@@ -228,7 +228,7 @@ impl ElfObject {
     fn load_section(
         &mut self,
         section_name: &str,
-        platform: &mut dyn EbpfPlatform,
+        platform: &dyn EbpfPlatform,
     ) -> Result<&SectionCacheEntry, UnmarshalError> {
         if !self.section_cache.contains_key(section_name) {
             return Err(UnmarshalError("Section not found".into()));
@@ -257,7 +257,7 @@ impl ElfObject {
     /// Mirrors C++ `ElfObject::list_programs()`.
     pub fn list_programs(
         &mut self,
-        platform: &mut dyn EbpfPlatform,
+        platform: &dyn EbpfPlatform,
     ) -> Result<&[ElfProgramInfo], UnmarshalError> {
         self.discover_programs()?;
         for section_name in self.section_order.clone() {
@@ -274,7 +274,7 @@ impl ElfObject {
         &mut self,
         desired_section: &str,
         desired_program: &str,
-        platform: &mut dyn EbpfPlatform,
+        platform: &dyn EbpfPlatform,
     ) -> Result<Vec<RawProgram>, UnmarshalError> {
         self.discover_programs()?;
         let is_desired =
@@ -352,7 +352,7 @@ pub fn read_elf(
     desired_section: &str,
     desired_program: &str,
     options: &EbpfVerifierOptions,
-    platform: &mut dyn EbpfPlatform,
+    platform: &dyn EbpfPlatform,
 ) -> Result<Vec<RawProgram>, UnmarshalError> {
     let elf = Elf::load(data, path)?;
     let global = extract_global_data(&elf, platform, options)?;
@@ -376,7 +376,7 @@ pub fn read_elf_file(
     desired_section: &str,
     desired_program: &str,
     options: &EbpfVerifierOptions,
-    platform: &mut dyn EbpfPlatform,
+    platform: &dyn EbpfPlatform,
 ) -> Result<Vec<RawProgram>, UnmarshalError> {
     let data = std::fs::read(path).map_err(|e| UnmarshalError(format!("{e} opening {path}")))?;
     read_elf(

@@ -5,14 +5,14 @@
 //! 64 set bits are -1 signed and 2^64 - 1 unsigned. Recording -1 for both makes `r > 5` look
 //! false, and the code behind that branch, which the kernel does run, is not checked.
 
-mod asm_analysis;
+mod common;
 
-use asm_analysis::analyze_asm;
+use common::analyze_asm;
 
 /// Sets r2 with `code`, then writes above the stack if r2 > 5 (unsigned).
 fn is_bad_store_reached(code: &str) -> bool {
     let asm = format!("{code}mov %r0, 0\njgt %r2, 5, +1\nexit\nstdw [%r10+8], 0\nexit\n");
-    analyze_asm(&asm).failed
+    !analyze_asm(&asm).passed()
 }
 
 #[test]

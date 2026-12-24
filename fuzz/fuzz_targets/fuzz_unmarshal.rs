@@ -49,7 +49,8 @@ fuzz_target!(|input: FuzzInput| {
 
     let info = ProgramInfo {
         program_type: EbpfProgramType {
-            name: "fuzz".to_string(),
+            // Not a Linux program type: the program may call what some program type may.
+            name: UNKNOWN_PROGRAM_TYPE_NAME.to_string(),
             ctx_descriptor: Some(&CTX_DESC),
             // Grant what a program type can grant, and let the context be memory: a refusal ends
             // the run before it gets to the rest of the program.
@@ -62,11 +63,7 @@ fuzz_target!(|input: FuzzInput| {
         ..ProgramInfo::default()
     };
 
-    let mut platform = LinuxPlatform::new();
-    platform.set_program_type(&EbpfProgramType {
-        name: UNKNOWN_PROGRAM_TYPE_NAME.to_string(),
-        ..info.program_type.clone()
-    });
+    let platform = LinuxPlatform::new();
     let opts = EbpfVerifierOptions::default();
     let mut notes = Vec::new();
     let _ = unmarshal(&insts, &mut notes, &info, &platform, &opts);

@@ -94,14 +94,14 @@ impl EbpfPlatform for TestPlatform {
     fn get_helper_prototype(&self, _n: i32) -> &crate::linux::spec_prototypes::HelperPrototype {
         unimplemented!("test platform does not support helpers")
     }
-    fn is_helper_usable(&self, _n: i32) -> bool {
+    fn is_helper_usable(&self, _n: i32, _program_type: &EbpfProgramType) -> bool {
         false
     }
     fn map_record_size(&self) -> usize {
         0
     }
     fn parse_maps_section(
-        &mut self,
+        &self,
         _descriptors: &mut Vec<EbpfMapDescriptor>,
         _data: &[u8],
         _record_size: usize,
@@ -115,9 +115,6 @@ impl EbpfPlatform for TestPlatform {
         _descriptors: &mut Vec<EbpfMapDescriptor>,
     ) -> Result<(), UnmarshalError> {
         Ok(())
-    }
-    fn get_map_descriptor(&self, _map_fd: i32) -> Option<&EbpfMapDescriptor> {
-        None
     }
     fn get_map_type(&self, _platform_specific_type: u32) -> EbpfMapType {
         EbpfMapType {
@@ -147,9 +144,9 @@ fn default_options() -> EbpfVerifierOptions {
 
 #[test]
 fn read_elf_rejects_garbage() {
-    let mut platform = TestPlatform;
+    let platform = TestPlatform;
     let options = default_options();
-    let result = read_elf(b"not an elf", "test.o", "", "", &options, &mut platform);
+    let result = read_elf(b"not an elf", "test.o", "", "", &options, &platform);
     assert!(result.is_err());
 }
 
@@ -173,9 +170,9 @@ fn read_elf_rejects_out_of_range_section_table() {
     header[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
     header[60..62].copy_from_slice(&5u16.to_le_bytes()); // e_shnum
 
-    let mut platform = TestPlatform;
+    let platform = TestPlatform;
     let options = default_options();
-    let result = read_elf(&header, "oob.o", "", "", &options, &mut platform);
+    let result = read_elf(&header, "oob.o", "", "", &options, &platform);
     assert!(
         result.is_err(),
         "out-of-range section table must be rejected"
@@ -189,9 +186,9 @@ fn load_simple_elf_from_samples() {
         eprintln!("Skipping test: {path} not found");
         return;
     };
-    let mut platform = TestPlatform;
+    let platform = TestPlatform;
     let options = default_options();
-    let programs = read_elf(&data, path, "", "", &options, &mut platform).unwrap();
+    let programs = read_elf(&data, path, "", "", &options, &platform).unwrap();
     assert!(!programs.is_empty(), "Expected at least one program");
     for prog in &programs {
         assert!(!prog.prog.is_empty(), "Program should have instructions");
@@ -209,14 +206,14 @@ fn load_elf_with_section_filter() {
         eprintln!("Skipping test: {path} not found");
         return;
     };
-    let mut platform = TestPlatform;
+    let platform = TestPlatform;
     let options = default_options();
 
-    let all_programs = read_elf(&data, path, "", "", &options, &mut platform).unwrap();
+    let all_programs = read_elf(&data, path, "", "", &options, &platform).unwrap();
     assert!(!all_programs.is_empty());
 
     let sec_name = &all_programs[0].section_name;
-    let filtered = read_elf(&data, path, sec_name, "", &options, &mut platform).unwrap();
+    let filtered = read_elf(&data, path, sec_name, "", &options, &platform).unwrap();
     for prog in &filtered {
         assert_eq!(&prog.section_name, sec_name);
     }
@@ -229,24 +226,17 @@ fn load_elf_nonexistent_section_fails() {
         eprintln!("Skipping test: {path} not found");
         return;
     };
-    let mut platform = TestPlatform;
+    let platform = TestPlatform;
     let options = default_options();
-    let result = read_elf(
-        &data,
-        path,
-        "nonexistent_section",
-        "",
-        &options,
-        &mut platform,
-    );
+    let result = read_elf(&data, path, "nonexistent_section", "", &options, &platform);
     assert!(result.is_err());
 }
 
 #[test]
 fn read_elf_file_nonexistent_path() {
-    let mut platform = TestPlatform;
+    let platform = TestPlatform;
     let options = default_options();
-    let result = read_elf_file("/nonexistent/path.o", "", "", &options, &mut platform);
+    let result = read_elf_file("/nonexistent/path.o", "", "", &options, &platform);
     assert!(result.is_err());
 }
 
@@ -276,9 +266,9 @@ fn load_btf_maps_elf() {
         eprintln!("Skipping test: {path} not found");
         return;
     };
-    let mut platform = TestPlatform;
+    let platform = TestPlatform;
     let options = default_options();
-    let programs = read_elf(&data, path, "", "", &options, &mut platform).unwrap();
+    let programs = read_elf(&data, path, "", "", &options, &platform).unwrap();
     assert!(!programs.is_empty(), "Expected at least one program");
 
     // twomaps_btf.o should have two BTF-defined maps
@@ -305,11 +295,11 @@ fn load_elf_with_line_info() {
         eprintln!("Skipping test: {path} not found");
         return;
     };
-    let mut platform = TestPlatform;
+    let platform = TestPlatform;
     let mut options = default_options();
     options.verbosity_opts.print_line_info = true;
 
-    let programs = read_elf(&data, path, "", "", &options, &mut platform).unwrap();
+    let programs = read_elf(&data, path, "", "", &options, &platform).unwrap();
     assert!(!programs.is_empty());
 
     // At least one program should have line info populated
@@ -337,10 +327,10 @@ fn load_elf_without_line_info() {
         eprintln!("Skipping test: {path} not found");
         return;
     };
-    let mut platform = TestPlatform;
+    let platform = TestPlatform;
     let options = default_options(); // print_line_info = false
 
-    let programs = read_elf(&data, path, "", "", &options, &mut platform).unwrap();
+    let programs = read_elf(&data, path, "", "", &options, &platform).unwrap();
     assert!(!programs.is_empty());
 
     // Line info should NOT be populated when print_line_info is false
@@ -359,9 +349,9 @@ fn load_map_in_map_btf() {
         eprintln!("Skipping test: {path} not found");
         return;
     };
-    let mut platform = TestPlatform;
+    let platform = TestPlatform;
     let options = default_options();
-    let programs = read_elf(&data, path, "", "", &options, &mut platform).unwrap();
+    let programs = read_elf(&data, path, "", "", &options, &platform).unwrap();
     assert!(!programs.is_empty(), "Expected at least one program");
 
     // map_in_map.o should have map descriptors with inner maps
@@ -420,9 +410,9 @@ fn read_elf_rejects_non_aligned_func_symbol() {
     // Symbol at offset 7 (not a multiple of 8) — should be rejected before
     // it can cause a non-aligned program boundary.
     let data = build_elf_with_func_symbol(7);
-    let mut platform = TestPlatform;
+    let platform = TestPlatform;
     let options = default_options();
-    let err = read_elf(&data, "synthetic.o", "", "", &options, &mut platform).unwrap_err();
+    let err = read_elf(&data, "synthetic.o", "", "", &options, &platform).unwrap_err();
     assert!(
         err.to_string()
             .contains("Non-instruction-aligned FUNC symbol"),
@@ -434,9 +424,9 @@ fn read_elf_rejects_non_aligned_func_symbol() {
 fn read_elf_accepts_aligned_func_symbol() {
     // Symbol at offset 8 — aligned. Should parse successfully.
     let data = build_elf_with_func_symbol(8);
-    let mut platform = TestPlatform;
+    let platform = TestPlatform;
     let options = default_options();
-    let programs = read_elf(&data, "synthetic.o", "", "", &options, &mut platform).unwrap();
+    let programs = read_elf(&data, "synthetic.o", "", "", &options, &platform).unwrap();
     assert!(!programs.is_empty());
 }
 
@@ -693,7 +683,7 @@ fn read_bytes(data: &[u8], section: &str) -> Result<Vec<RawProgram>, UnmarshalEr
         section,
         "",
         &EbpfVerifierOptions::default(),
-        &mut LinuxPlatform::new(),
+        &LinuxPlatform::new(),
     )
 }
 
@@ -1362,7 +1352,7 @@ fn object_reports_the_section_that_failed_to_load() {
     let object = || ElfObject::from_bytes(data.clone(), "memory", EbpfVerifierOptions::default());
     let get = |section: &str, program: &str| {
         object()
-            .get_programs(section, program, &mut LinuxPlatform::new())
+            .get_programs(section, program, &LinuxPlatform::new())
             .map(|programs| programs.len())
             .map_err(|e| e.0)
     };
@@ -1379,7 +1369,7 @@ fn object_reports_the_section_that_failed_to_load() {
     assert_eq!(get("", "none").unwrap_err(), "Program not found: none");
 
     let mut object = object();
-    let programs = object.list_programs(&mut LinuxPlatform::new()).unwrap();
+    let programs = object.list_programs(&LinuxPlatform::new()).unwrap();
     let listed: Vec<_> = programs
         .iter()
         .map(|p| (p.function_name.as_str(), p.reject_load))
@@ -1394,7 +1384,7 @@ fn object_bounds_the_errors_it_keeps() {
     let access = "9".repeat(100_000);
     let data = core_program(&[PLACEHOLDER], &types, &access, FIELD_BYTE_OFFSET).build();
     let mut object = ElfObject::from_bytes(data, "memory", EbpfVerifierOptions::default());
-    let programs = object.list_programs(&mut LinuxPlatform::new()).unwrap();
+    let programs = object.list_programs(&LinuxPlatform::new()).unwrap();
     let reason = &programs[0].reject_load_reason;
     assert!(reason.contains("Invalid CO-RE access string"), "{reason}");
     assert!(reason.len() <= MAX_LOAD_ERROR_LENGTH + "...".len());

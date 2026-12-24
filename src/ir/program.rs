@@ -21,7 +21,9 @@ use crate::ir::syntax::{
 use crate::ir::unmarshal::{conformance_groups, is_tail_call_return_type};
 use crate::platform::EbpfPlatform;
 use crate::spec::config::{EbpfRuntimeConfig, EbpfVerifierOptions};
-use crate::spec::type_descriptors::{EbpfMapDescriptor, EbpfMapValueType, ProgramInfo};
+use crate::spec::type_descriptors::{
+    EbpfMapDescriptor, EbpfMapValueType, EbpfProgramType, ProgramInfo,
+};
 
 /// Delimiter used between stack frame components in labels.
 const STACK_FRAME_DELIMITER: char = '/';
@@ -44,19 +46,27 @@ impl fmt::Display for InvalidControlFlow {
 
 impl std::error::Error for InvalidControlFlow {}
 
-fn is_tail_call_helper(call: &Call, platform: &dyn EbpfPlatform) -> bool {
+fn is_tail_call_helper(
+    call: &Call,
+    program_type: &EbpfProgramType,
+    platform: &dyn EbpfPlatform,
+) -> bool {
     if call.kind != CallKind::Helper {
         return false;
     }
-    if !platform.is_helper_usable(call.func) {
+    if !platform.is_helper_usable(call.func, program_type) {
         return false;
     }
     is_tail_call_return_type(platform.get_helper_prototype(call.func).return_type)
 }
 
-fn is_tail_call_site(ins: &Instruction, platform: &dyn EbpfPlatform) -> bool {
+fn is_tail_call_site(
+    ins: &Instruction,
+    program_type: &EbpfProgramType,
+    platform: &dyn EbpfPlatform,
+) -> bool {
     match ins {
-        Instruction::Call(call) => is_tail_call_helper(call, platform),
+        Instruction::Call(call) => is_tail_call_helper(call, program_type, platform),
         // At CFG-construction time callx targets are unknown.
         // Conservatively treat callx as a potential tail-call site.
         Instruction::Callx(_) => true,
@@ -102,7 +112,7 @@ fn collect_wto_labels(component: &CycleOrLabel, labels: &mut BTreeSet<Label>) {
 }
 
 /// Pass: ValidateTailCalls
-/// Reads    : Program (CFG + instructions), Wto, platform, runtime configuration.
+/// Reads    : Program (CFG + instructions), Wto, program type, platform, runtime configuration.
 /// Writes   : nothing.
 /// Throws   : `InvalidControlFlow` if the reachable tail-call chain exceeds the fixed limit, or if
 ///            a reachable tail call is made where the callers' frames hold too much stack.
@@ -118,6 +128,7 @@ fn collect_wto_labels(component: &CycleOrLabel, labels: &mut BTreeSet<Label>) {
 fn pass_validate_tail_calls(
     prog: &Program,
     wto: &Wto,
+    program_type: &EbpfProgramType,
     platform: &dyn EbpfPlatform,
     runtime: &EbpfRuntimeConfig,
 ) -> Result<(), InvalidControlFlow> {
@@ -160,7 +171,7 @@ fn pass_validate_tail_calls(
             .get(label)
             .expect("reachable label missing SCC");
 
-        if is_tail_call_site(prog.instruction_at(label), platform) {
+        if is_tail_call_site(prog.instruction_at(label), program_type, platform) {
             if matches!(prog.instruction_at(label), Instruction::Call(_))
                 && let Some(violation) =
                     tail_call_stack_violation(label.call_stack_depth(), runtime)
@@ -405,7 +416,7 @@ impl Program {
     /// by debug-asserts inside the passes themselves.
     pub fn from_sequence(
         inst_seq: &InstructionSeq,
-        info: &mut ProgramInfo,
+        info: &ProgramInfo,
         platform: &dyn EbpfPlatform,
         options: &EbpfVerifierOptions,
     ) -> Result<Program, InvalidControlFlow> {
@@ -427,7 +438,13 @@ impl Program {
         );
         pass_validate_control_flow_targets(&builder, inst_seq)?;
         pass_connect_edges(&mut builder, inst_seq, options.must_have_exit)?;
-        pass_inline_local_calls(&mut builder, inst_seq, platform, &options.runtime)?;
+        pass_inline_local_calls(
+            &mut builder,
+            inst_seq,
+            &info.program_type,
+            platform,
+            &options.runtime,
+        )?;
 
         // Fails if loops nest deeper than max_loop_nesting_depth.
         let wto =
@@ -436,7 +453,13 @@ impl Program {
                     message: err.to_string(),
                 }
             })?;
-        pass_validate_tail_calls(&builder.prog, &wto, platform, &options.runtime)?;
+        pass_validate_tail_calls(
+            &builder.prog,
+            &wto,
+            &info.program_type,
+            platform,
+            &options.runtime,
+        )?;
         pass_compute_callback_metadata(&mut builder.prog);
         if options.runtime.check_for_termination {
             pass_insert_termination_counters(&mut builder, &wto);
@@ -782,6 +805,7 @@ fn pass_connect_edges(
 fn pass_inline_local_calls(
     builder: &mut CfgBuilder,
     insts: &InstructionSeq,
+    program_type: &EbpfProgramType,
     platform: &dyn EbpfPlatform,
     runtime: &EbpfRuntimeConfig,
 ) -> Result<(), InvalidControlFlow> {
@@ -791,6 +815,7 @@ fn pass_inline_local_calls(
     );
     let context = InlineContext {
         original_cfg: builder.prog.cfg.clone(),
+        program_type,
         platform,
         runtime,
     };
@@ -1304,6 +1329,7 @@ fn resolve_pseudo_load(
 struct InlineContext<'a> {
     /// The graph as connected before any call was inlined.
     original_cfg: Cfg,
+    program_type: &'a EbpfProgramType,
     platform: &'a dyn EbpfPlatform,
     runtime: &'a EbpfRuntimeConfig,
 }
@@ -1446,7 +1472,11 @@ fn add_cfg_nodes(
                 builder.add_child(&label, &next_label);
             }
         }
-        if is_tail_call_site(builder.prog.instruction_at(&label), context.platform) {
+        if is_tail_call_site(
+            builder.prog.instruction_at(&label),
+            context.program_type,
+            context.platform,
+        ) {
             // A successful tail call replaces only the current frame: the target program's exit
             // returns to the caller of this subprogram, with the target's r0 and without running
             // the rest of the subprogram. Give the site a second successor that pops the frame
@@ -1527,24 +1557,24 @@ mod tests {
         ]
     }
 
-    /// A platform that verifies an xdp program: whether a helper such as bpf_tail_call may be called
-    /// depends on the type of the program.
-    fn xdp_platform() -> LinuxPlatform {
-        let mut platform = LinuxPlatform::new();
-        let program_type = platform.get_program_type("xdp", "");
-        platform.set_program_type(&program_type);
-        platform
+    /// An xdp program: whether a helper such as bpf_tail_call may be called depends on the type of
+    /// the program.
+    fn xdp_info() -> ProgramInfo {
+        ProgramInfo {
+            program_type: LinuxPlatform::new().get_program_type("xdp", ""),
+            ..ProgramInfo::default()
+        }
     }
 
     #[test]
     fn test_program_from_sequence_simple() {
         let seq = create_simple_seq();
-        let mut info = ProgramInfo::default();
+        let info = ProgramInfo::default();
         let platform = LinuxPlatform::new();
         let opts = EbpfVerifierOptions::default();
 
         let prog =
-            Program::from_sequence(&seq, &mut info, &platform, &opts).expect("Result should be Ok");
+            Program::from_sequence(&seq, &info, &platform, &opts).expect("Result should be Ok");
 
         // Check CFG structure
         // Entry -> 0 -> 1 -> Exit
@@ -1595,10 +1625,10 @@ mod tests {
                 None,
             ),
         ];
-        let mut info = ProgramInfo::default();
+        let info = ProgramInfo::default();
         let platform = LinuxPlatform::new();
         let opts = EbpfVerifierOptions::default();
-        let err = Program::from_sequence(&seq, &mut info, &platform, &opts)
+        let err = Program::from_sequence(&seq, &info, &platform, &opts)
             .err()
             .expect("expected InvalidControlFlow rejection");
         assert!(err.message.contains("instruction boundary"));
@@ -1607,11 +1637,11 @@ mod tests {
     #[test]
     fn test_program_empty_error() {
         let seq: InstructionSeq = Vec::new();
-        let mut info = ProgramInfo::default();
+        let info = ProgramInfo::default();
         let platform = LinuxPlatform::new();
         let opts = EbpfVerifierOptions::default();
 
-        let res = Program::from_sequence(&seq, &mut info, &platform, &opts);
+        let res = Program::from_sequence(&seq, &info, &platform, &opts);
         assert!(res.is_err());
     }
 
@@ -1640,10 +1670,10 @@ mod tests {
             ),
         ];
 
-        let mut info = ProgramInfo::default();
+        let info = ProgramInfo::default();
         let platform = LinuxPlatform::new();
         let opts = EbpfVerifierOptions::default();
-        let Err(err) = Program::from_sequence(&seq, &mut info, &platform, &opts) else {
+        let Err(err) = Program::from_sequence(&seq, &info, &platform, &opts) else {
             panic!("the address of a platform variable is not modeled")
         };
         assert_eq!(
@@ -1677,11 +1707,11 @@ mod tests {
             ),
         ];
 
-        let mut info = ProgramInfo::default();
+        let info = ProgramInfo::default();
         let platform = LinuxPlatform::new();
         let opts = EbpfVerifierOptions::default();
         let program =
-            Program::from_sequence(&seq, &mut info, &platform, &opts).expect("expected valid CFG");
+            Program::from_sequence(&seq, &info, &platform, &opts).expect("expected valid CFG");
 
         match program.instruction_at(&Label::new(0)) {
             Instruction::LoadPseudo(pseudo) => {
@@ -1725,11 +1755,11 @@ mod tests {
             ),
         ];
 
-        let mut info = ProgramInfo::default();
+        let info = ProgramInfo::default();
         let platform = LinuxPlatform::new();
         let opts = EbpfVerifierOptions::default();
         let prog =
-            Program::from_sequence(&seq, &mut info, &platform, &opts).expect("expected valid CFG");
+            Program::from_sequence(&seq, &info, &platform, &opts).expect("expected valid CFG");
 
         assert!(prog.callback_target_labels().contains(&0));
         assert!(prog.callback_target_labels().contains(&2));
@@ -1766,10 +1796,10 @@ mod tests {
             None,
         ));
 
-        let mut info = ProgramInfo::default();
-        let platform = xdp_platform();
+        let info = xdp_info();
+        let platform = LinuxPlatform::new();
         let opts = EbpfVerifierOptions::default();
-        let Err(err) = Program::from_sequence(&seq, &mut info, &platform, &opts) else {
+        let Err(err) = Program::from_sequence(&seq, &info, &platform, &opts) else {
             panic!("must reject >33 tail calls")
         };
         assert!(err.message.contains("tail call chain depth exceeds 33"));
@@ -1803,11 +1833,10 @@ mod tests {
             None,
         ));
 
-        let mut info = ProgramInfo::default();
-        let platform = xdp_platform();
+        let info = xdp_info();
+        let platform = LinuxPlatform::new();
         let opts = EbpfVerifierOptions::default();
-        Program::from_sequence(&seq, &mut info, &platform, &opts)
-            .expect("depth 33 should be accepted");
+        Program::from_sequence(&seq, &info, &platform, &opts).expect("depth 33 should be accepted");
     }
 
     #[test]
@@ -1849,7 +1878,7 @@ mod tests {
         });
         let platform = LinuxPlatform::new();
         let opts = EbpfVerifierOptions::default();
-        let program = Program::from_sequence(&seq, &mut info, &platform, &opts)
+        let program = Program::from_sequence(&seq, &info, &platform, &opts)
             .expect("map-by-index must resolve");
         assert_eq!(
             program.instruction_at(&Label::new(0)),
@@ -1881,10 +1910,10 @@ mod tests {
             ),
         ];
 
-        let mut info = ProgramInfo::default();
+        let info = ProgramInfo::default();
         let platform = LinuxPlatform::new();
         let opts = EbpfVerifierOptions::default();
-        let Err(err) = Program::from_sequence(&seq, &mut info, &platform, &opts) else {
+        let Err(err) = Program::from_sequence(&seq, &info, &platform, &opts) else {
             panic!("unknown kfunc id must be rejected")
         };
         assert!(
@@ -1915,11 +1944,11 @@ mod tests {
             ),
         ];
 
-        let mut info = ProgramInfo::default();
+        let info = ProgramInfo::default();
         let platform = LinuxPlatform::new();
         let opts = EbpfVerifierOptions::default();
-        let program = Program::from_sequence(&seq, &mut info, &platform, &opts)
-            .expect("known kfunc must pass");
+        let program =
+            Program::from_sequence(&seq, &info, &platform, &opts).expect("known kfunc must pass");
         match program.instruction_at(&Label::new(0)) {
             Instruction::Call(call) => {
                 assert_eq!(call.kind, CallKind::Kfunc);
@@ -1951,10 +1980,10 @@ mod tests {
             None,
         ));
 
-        let mut info = ProgramInfo::default();
+        let info = ProgramInfo::default();
         let platform = LinuxPlatform::new();
         let opts = EbpfVerifierOptions::default();
-        Program::from_sequence(&seq, &mut info, &platform, &opts)
+        Program::from_sequence(&seq, &info, &platform, &opts)
             .expect("kfunc id overlap must not trigger tail-call-depth rejection");
     }
 }
