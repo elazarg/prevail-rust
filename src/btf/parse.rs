@@ -674,51 +674,6 @@ pub fn parse_line_information(
 
 // ── Read a null-terminated string from raw BTF data at a given offset ──
 
-/// Read a null-terminated string from raw `.BTF` bytes at a given
-/// offset within the string table. Used for CO-RE access strings.
-pub fn read_btf_string(btf_data: &[u8], string_offset: u32) -> Result<String, UnmarshalError> {
-    let hdr_size = mem::size_of::<BtfHeader>();
-    if btf_data.len() < hdr_size {
-        return Err(UnmarshalError(
-            "Invalid .BTF section - too small for header".into(),
-        ));
-    }
-
-    let mut offset = 0usize;
-    let mut header = read_struct::<BtfHeader>(btf_data, &mut offset, 0, btf_data.len())?;
-    if header.magic == BTF_HEADER_MAGIC_BIG_ENDIAN {
-        swap_header(&mut header);
-    }
-
-    let str_start = header.hdr_len as usize + header.str_off as usize;
-    let str_end = str_start + header.str_len as usize;
-    if str_end > btf_data.len() {
-        return Err(UnmarshalError(
-            "Invalid .BTF section - string table out of range".into(),
-        ));
-    }
-    let target = str_start + string_offset as usize;
-
-    if target >= str_end {
-        return Err(UnmarshalError(
-            "Invalid .BTF section - access string offset out of range".into(),
-        ));
-    }
-
-    let mut end = target;
-    while end < str_end && btf_data[end] != 0 {
-        end += 1;
-    }
-
-    std::str::from_utf8(&btf_data[target..end])
-        .map(|s| s.to_string())
-        .map_err(|e| {
-            UnmarshalError(format!(
-                "Invalid .BTF section - non-UTF8 access string: {e}"
-            ))
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -794,7 +749,7 @@ mod tests {
         // str_len claims a string table far larger than btf_data actually is.
         btf_data[20..24].copy_from_slice(&1_000_000u32.to_le_bytes());
 
-        let result = read_btf_string(&btf_data, 0);
+        let result = parse_types(&btf_data);
         assert!(result.is_err(), "expected an error, got {result:?}");
     }
 }

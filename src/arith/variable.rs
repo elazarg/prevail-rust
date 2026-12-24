@@ -20,10 +20,6 @@ impl Variable {
         Variable { id }
     }
 
-    pub fn hash_value(&self) -> u64 {
-        self.id
-    }
-
     pub(crate) fn id(&self) -> u64 {
         self.id
     }

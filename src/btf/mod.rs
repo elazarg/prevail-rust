@@ -168,13 +168,6 @@ pub struct BpfLineInfo {
     pub line_col: u32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, FromBytes)]
-pub struct BpfFuncInfo {
-    pub insn_off: u32,
-    pub type_id: u32,
-}
-
 // ── Info extraction helpers ──────────────────────────────────────────
 
 #[inline]

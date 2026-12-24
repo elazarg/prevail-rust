@@ -102,15 +102,6 @@ impl OffsetMap {
 }
 
 impl OffsetMap {
-    /// Size of the stack arena this map is scoped to (not the live-cell count).
-    pub fn len(&self) -> usize {
-        self.total_stack_size
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.total_stack_size == 0
-    }
-
     fn remove_cells(&mut self, cells: &[Cell]) {
         for c in cells {
             if let Some(bucket) = self.sizes.get_mut(&c.offset) {
@@ -228,11 +219,6 @@ impl ArrayMap {
         }
     }
 
-    /// Total stack size in bytes (used to size new `OffsetMap`s).
-    pub fn total_stack_size(&self) -> i32 {
-        self.total_stack_size
-    }
-
     /// Return a mutable reference to the `OffsetMap` for `kind`,
     /// creating one sized to `total_stack_size` if absent.
     pub fn entry_or_default(&mut self, kind: DataKind) -> &mut OffsetMap {
@@ -244,18 +230,6 @@ impl ArrayMap {
 
     pub fn get(&self, kind: &DataKind) -> Option<&OffsetMap> {
         self.inner.get(kind)
-    }
-
-    pub fn get_mut(&mut self, kind: &DataKind) -> Option<&mut OffsetMap> {
-        self.inner.get_mut(kind)
-    }
-
-    pub fn contains_key(&self, kind: &DataKind) -> bool {
-        self.inner.contains_key(kind)
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (&DataKind, &OffsetMap)> {
-        self.inner.iter()
     }
 
     /// Union `other` into `self` so the resulting registry tracks every cell
@@ -472,27 +446,8 @@ impl ArrayDomain {
         self.num_bytes.len() as i32
     }
 
-    /// Borrow the per-domain cell registry for inspection (used by the
-    /// transformer / fwd-analyzer when they need to consult cell layout
-    /// without going through a load/store method).
-    pub fn cells(&self) -> &ArrayMap {
-        &self.cells
-    }
-
-    pub fn set_to_top(&mut self) {
-        self.num_bytes.set_to_top();
-    }
-
-    pub fn set_to_bottom(&mut self) {
-        self.num_bytes.set_to_bottom();
-    }
-
     pub fn is_bottom(&self) -> bool {
         self.num_bytes.is_bottom()
-    }
-
-    pub fn is_top(&self) -> bool {
-        self.num_bytes.is_top()
     }
 
     pub fn is_included_in(&self, other: &ArrayDomain) -> bool {
@@ -529,11 +484,6 @@ impl ArrayDomain {
     pub fn widen(&self, other: &ArrayDomain) -> ArrayDomain {
         // Widen = join for bitset domain (cells merge identically).
         self.join(other)
-    }
-
-    pub fn narrow(&self, other: &ArrayDomain) -> ArrayDomain {
-        // Narrow = meet for bitset domain (cells merge identically).
-        self.meet(other)
     }
 
     pub fn to_set(&self) -> StringInvariant {

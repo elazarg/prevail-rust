@@ -239,10 +239,7 @@ impl TypeDomain {
         }
     }
 
-    pub fn set_to_top(&mut self) {
-        self.state = Some(State::top());
-    }
-
+    #[cfg(test)]
     pub fn is_bottom(&self) -> bool {
         self.state.is_none()
     }

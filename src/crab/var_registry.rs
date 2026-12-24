@@ -198,11 +198,6 @@ impl VariableRegistry {
         self.cell_var(kind, &o, &s)
     }
 
-    /// Get/create the variable `r{i}.map_fd_programs`.
-    pub fn map_fd_programs_reg(&mut self, i: i32) -> Variable {
-        self.reg(DataKind::MapFdPrograms, i)
-    }
-
     /// Given a type variable, derive the variable of a different `kind` by replacing
     /// the suffix after the last dot.
     ///
@@ -247,11 +242,6 @@ impl VariableRegistry {
                 ..VarMetadata::default()
             },
         )
-    }
-
-    /// Whether the variable represents a `.type` field.
-    pub fn is_type(&self, v: Variable) -> bool {
-        self.metadata[v.id() as usize].kind == Some(DataKind::Types)
     }
 
     /// Whether the variable represents a `.uvalue` field.
@@ -460,15 +450,6 @@ mod tests {
         let mut reg = VariableRegistry::new();
         let v = reg.loop_counter("42");
         assert_eq!(reg.name(v), "pc[42]");
-    }
-
-    #[test]
-    fn test_is_type() {
-        let mut reg = VariableRegistry::new();
-        let type_var = reg.type_reg(0);
-        let sval_var = reg.reg(DataKind::Svalues, 0);
-        assert!(reg.is_type(type_var));
-        assert!(!reg.is_type(sval_var));
     }
 
     #[test]

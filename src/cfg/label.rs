@@ -142,25 +142,6 @@ impl fmt::Display for Label {
     }
 }
 
-/// Convert a label to a 16-bit offset relative to `pc`.
-///
-/// Returns the offset if it fits in an i16, or 0 otherwise.
-pub fn label_to_offset16(pc: Pc, label: &Label) -> i16 {
-    let offset = label.from as i64 - pc as i64 - 1;
-    let is16 = (i16::MIN as i64) <= offset && offset <= (i16::MAX as i64);
-    if is16 { offset as i16 } else { 0 }
-}
-
-/// Convert a label to a 32-bit offset relative to `pc`.
-///
-/// Returns the offset if it does NOT fit in an i16, or 0 otherwise.
-/// This is used with the JA32 opcode where the offset goes in `imm`.
-pub fn label_to_offset32(pc: Pc, label: &Label) -> i32 {
-    let offset = label.from as i64 - pc as i64 - 1;
-    let is16 = (i16::MIN as i64) <= offset && offset <= (i16::MAX as i64);
-    if is16 { 0 } else { offset as i32 }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,21 +236,5 @@ mod tests {
         assert_eq!(counter.from, 3);
         assert_eq!(counter.to, 7);
         assert_eq!(counter.special_label, "counter");
-    }
-
-    #[test]
-    fn test_label_to_offset16() {
-        // Offset fits in i16
-        assert_eq!(label_to_offset16(10, &Label::new(20)), 9);
-        // Offset doesn't fit in i16 — returns 0
-        assert_eq!(label_to_offset16(0, &Label::new(40000)), 0);
-    }
-
-    #[test]
-    fn test_label_to_offset32() {
-        // Offset fits in i16 — returns 0
-        assert_eq!(label_to_offset32(10, &Label::new(20)), 0);
-        // Offset doesn't fit in i16 — returns the offset as i32
-        assert_eq!(label_to_offset32(0, &Label::new(40000)), 39999);
     }
 }

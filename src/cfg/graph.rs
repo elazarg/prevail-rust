@@ -78,6 +78,7 @@ impl Cfg {
     }
 
     /// Returns the number of nodes in the CFG.
+    #[cfg(test)]
     pub fn size(&self) -> usize {
         self.neighbours.len()
     }
@@ -183,6 +184,7 @@ impl Default for Cfg {
 ///
 /// Entry and exit labels must appear explicitly in the adjacency list if they
 /// have edges; they are pre-inserted by the CFG constructor.
+#[cfg(test)]
 pub fn cfg_from_adjacency_list(adj: &[(Label, Vec<Label>)]) -> Cfg {
     let mut cfg = Cfg::new();
     // Insert all non-entry/exit labels.
@@ -228,21 +230,6 @@ impl BasicBlock {
     /// The last label in the block.
     pub fn last_label(&self) -> &Label {
         self.labels.last().unwrap()
-    }
-
-    /// Iterator over labels in the block.
-    pub fn iter(&self) -> std::slice::Iter<'_, Label> {
-        self.labels.iter()
-    }
-
-    /// Number of labels in the block.
-    pub fn len(&self) -> usize {
-        self.labels.len()
-    }
-
-    /// Whether the block is empty.
-    pub fn is_empty(&self) -> bool {
-        self.labels.is_empty()
     }
 }
 
@@ -404,7 +391,7 @@ mod tests {
         let bb = blocks.iter().next().unwrap();
         assert_eq!(*bb.first_label(), l(1));
         assert_eq!(*bb.last_label(), l(3));
-        assert_eq!(bb.len(), 3);
+        assert_eq!(bb.labels.len(), 3);
     }
 
     #[test]

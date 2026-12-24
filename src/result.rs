@@ -996,7 +996,7 @@ mod tests {
             is64: true,
             lddw: false,
         });
-        let dom = EbpfDomain::top(&EbpfRuntimeConfig::default());
+        let dom = EbpfDomain::new(&EbpfRuntimeConfig::default());
         let mut registry = VariableRegistry::new();
         let deps =
             extract_instruction_deps(&ins, &dom, &EbpfRuntimeConfig::default(), &mut registry);
@@ -1016,7 +1016,7 @@ mod tests {
             is64: true,
             lddw: false,
         });
-        let dom = EbpfDomain::top(&EbpfRuntimeConfig::default());
+        let dom = EbpfDomain::new(&EbpfRuntimeConfig::default());
         let mut registry = VariableRegistry::new();
         let deps =
             extract_instruction_deps(&ins, &dom, &EbpfRuntimeConfig::default(), &mut registry);
@@ -1039,7 +1039,7 @@ mod tests {
             is_load: true,
             is_signed: false,
         });
-        let dom = EbpfDomain::top(&EbpfRuntimeConfig::default());
+        let dom = EbpfDomain::new(&EbpfRuntimeConfig::default());
         let mut registry = VariableRegistry::new();
         let deps =
             extract_instruction_deps(&ins, &dom, &EbpfRuntimeConfig::default(), &mut registry);
@@ -1062,7 +1062,7 @@ mod tests {
             is_load: false,
             is_signed: false,
         });
-        let dom = EbpfDomain::top(&EbpfRuntimeConfig::default());
+        let dom = EbpfDomain::new(&EbpfRuntimeConfig::default());
         let mut registry = VariableRegistry::new();
         let deps =
             extract_instruction_deps(&ins, &dom, &EbpfRuntimeConfig::default(), &mut registry);

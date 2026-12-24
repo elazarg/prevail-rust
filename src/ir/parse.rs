@@ -22,8 +22,8 @@ use crate::crab::type_encoding::{DataKind, T_NUM, regkind, string_to_type_encodi
 use crate::crab::var_registry::VariableRegistry;
 use crate::ir::syntax::{
     Assume, Atomic, AtomicOp, Bin, BinOp, CallBtf, CallLocal, Callx, Condition, ConditionOp, Deref,
-    Exit, Imm, Instruction, InstructionSeq, Jmp, LoadMapAddress, LoadMapFd, LoadPseudo, Mem,
-    Packet, PseudoAddress, PseudoAddressKind, Reg, Un, UnOp, Undefined, Value,
+    Exit, Imm, Instruction, Jmp, LoadMapAddress, LoadMapFd, LoadPseudo, Mem, Packet, PseudoAddress,
+    PseudoAddressKind, Reg, Un, UnOp, Undefined, Value,
 };
 use crate::spec::vm_isa::AccessSize;
 
@@ -153,9 +153,6 @@ static RE_GOTO: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 // parse_program
-static RE_LABEL: LazyLock<Regex> = LazyLock::new(|| compile(&format!("{LABEL_PAT}:")));
-static RE_PREFIX: LazyLock<Regex> = LazyLock::new(|| compile(r"^\s*(\d+:)?\s*"));
-
 // parse_linear_constraints
 static RE_SPECIAL_EQ_IMM: LazyLock<Regex> =
     LazyLock::new(|| compile(&format!("^{SPECIAL_VAR}={IMM}$")));
@@ -404,17 +401,6 @@ fn make_deref(
 // ---------------------------------------------------------------------------
 // parse_instruction
 // ---------------------------------------------------------------------------
-
-/// Parse a single text line into an `Instruction`.
-///
-/// `label_name_to_label` maps named labels (like `"<entry>"`) to `Label` values.
-/// `platform` is optional; when provided, `call <imm>` instructions are resolved
-/// via `make_call`.
-///
-/// Returns `Instruction::Undefined` if the line doesn't match any known pattern.
-pub fn parse_instruction(line: &str, label_name_to_label: &BTreeMap<String, Label>) -> Instruction {
-    parse_instruction_with_platform(line, label_name_to_label, None)
-}
 
 /// Like `parse_instruction`, but with an optional platform for resolving `call <imm>`.
 pub fn parse_instruction_with_platform(
@@ -740,53 +726,6 @@ pub fn parse_instruction_with_platform(
 // ---------------------------------------------------------------------------
 // parse_program (for completeness; marked [[maybe_unused]] in C++)
 // ---------------------------------------------------------------------------
-
-/// Parse a multi-line eBPF assembly program into an instruction sequence.
-///
-/// Each line may optionally be preceded by a label of the form `<name>:`.
-/// Lines with only whitespace or that parse to `Undefined` are skipped.
-pub fn parse_program(source: &str) -> InstructionSeq {
-    let mut labeled_insts: InstructionSeq = Vec::new();
-    let mut seen_labels: BTreeSet<Label> = BTreeSet::new();
-    let mut next_label: Option<Label> = None;
-
-    for line in source.lines() {
-        let mut remaining = line.to_string();
-
-        if let Some(m) = RE_LABEL.find(&remaining) {
-            let caps = RE_LABEL.captures(&remaining).unwrap();
-            let label_text = caps.get(1).unwrap().as_str();
-            let l = Label::new(to_int(label_text));
-            if seen_labels.contains(&l) {
-                panic!("duplicate labels");
-            }
-            seen_labels.insert(l.clone());
-            next_label = Some(l);
-            remaining = remaining[m.end()..].to_string();
-        }
-
-        if let Some(m) = RE_PREFIX.find(&remaining) {
-            remaining = remaining[m.end()..].to_string();
-        }
-
-        if remaining.is_empty() {
-            continue;
-        }
-
-        let ins = parse_instruction(&remaining, &BTreeMap::new());
-        if matches!(ins, Instruction::Undefined(_)) {
-            continue;
-        }
-
-        if next_label.is_none() {
-            next_label = Some(Label::new(labeled_insts.len() as i32));
-        }
-
-        labeled_insts.push((next_label.take().unwrap(), ins, None));
-    }
-
-    labeled_insts
-}
 
 // ---------------------------------------------------------------------------
 // special_var

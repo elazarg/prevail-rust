@@ -89,6 +89,7 @@ impl LinearExpression {
     }
 
     /// Subtract a variable (coefficient 1).
+    #[cfg(test)]
     pub fn subtract_variable(&self, variable: Variable) -> LinearExpression {
         let mut variable_terms = self.variable_terms.clone();
         let new_coeff = self.coefficient_of(&variable) - Number::from(1i32);

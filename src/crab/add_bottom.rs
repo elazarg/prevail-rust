@@ -39,23 +39,12 @@ impl AddBottom {
         AddBottom { dom: None }
     }
 
-    pub fn set_to_top(&mut self) {
-        match &mut self.dom {
-            Some(d) => d.set_to_top(),
-            None => self.dom = Some(FiniteDomain::top()),
-        }
-    }
-
     pub fn set_to_bottom(&mut self) {
         self.dom = None;
     }
 
     pub fn is_bottom(&self) -> bool {
         self.dom.is_none()
-    }
-
-    pub fn is_top(&self) -> bool {
-        self.dom.as_ref().is_some_and(|d| d.is_top())
     }
 
     /// Access the inner FiniteDomain. Panics if bottom.
@@ -78,10 +67,6 @@ impl AddBottom {
             (_, None) => false,
             (Some(a), Some(b)) => a.is_included_in(b),
         }
-    }
-
-    pub fn join(&self, other: &AddBottom) -> AddBottom {
-        self.lift_binary(other, |a, b| a.join(b))
     }
 
     pub fn join_assign(&mut self, other: &AddBottom) {
@@ -131,21 +116,6 @@ impl AddBottom {
             (Some(a), Some(b)) => AddBottom {
                 dom: Some(a.narrow(b)),
             },
-        }
-    }
-
-    /// Apply a constraint and return a new domain (for "when" operation).
-    pub fn when(&self, cst: &LinearConstraint, reg: &VariableRegistry) -> AddBottom {
-        match &self.dom {
-            Some(d) => {
-                let mut result = d.clone();
-                if !result.add_constraint(cst, reg) {
-                    AddBottom::bottom()
-                } else {
-                    AddBottom { dom: Some(result) }
-                }
-            }
-            None => AddBottom::bottom(),
         }
     }
 
@@ -277,20 +247,6 @@ impl AddBottom {
     ) {
         if let Some(d) = &mut self.dom {
             d.apply_binop_var_var(op, x, y, z, finite_width, reg);
-        }
-    }
-
-    pub fn apply_binop_var_num(
-        &mut self,
-        op: FiniteBinOp,
-        x: Variable,
-        y: Variable,
-        z: &Number,
-        finite_width: i32,
-        reg: &VariableRegistry,
-    ) {
-        if let Some(d) = &mut self.dom {
-            d.apply_binop_var_num(op, x, y, z, finite_width, reg);
         }
     }
 

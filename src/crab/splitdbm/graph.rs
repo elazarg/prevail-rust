@@ -189,6 +189,7 @@ impl AdaptGraph {
         self.succs.len()
     }
 
+    #[cfg(test)]
     pub fn num_edges(&self) -> usize {
         self.edge_count
     }

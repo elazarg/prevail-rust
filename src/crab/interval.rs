@@ -189,51 +189,6 @@ impl Interval {
         Interval::new(max(self.lb, x.lb), min(self.ub, x.ub))
     }
 
-    /// Widening.
-    pub fn widen(&self, x: &Interval) -> Interval {
-        if self.is_bottom() {
-            return *x;
-        }
-        if x.is_bottom() {
-            return *self;
-        }
-        let new_lb = if x.lb < self.lb {
-            MINUS_INFINITY
-        } else {
-            self.lb
-        };
-        let new_ub = if self.ub < x.ub {
-            PLUS_INFINITY
-        } else {
-            self.ub
-        };
-        Interval {
-            lb: new_lb,
-            ub: new_ub,
-        }
-    }
-
-    /// Narrowing.
-    pub fn narrow(&self, x: &Interval) -> Interval {
-        if self.is_bottom() || x.is_bottom() {
-            return Interval::bottom();
-        }
-        let new_lb = if self.lb.is_infinite() && x.lb.is_finite() {
-            x.lb
-        } else {
-            self.lb
-        };
-        let new_ub = if self.ub.is_infinite() && x.ub.is_finite() {
-            x.ub
-        } else {
-            self.ub
-        };
-        Interval {
-            lb: new_lb,
-            ub: new_ub,
-        }
-    }
-
     // ========================================================================
     // Arithmetic operations
     // ========================================================================
@@ -628,34 +583,6 @@ impl Interval {
         Interval::top()
     }
 
-    pub fn lshr(&self, x: &Interval) -> Interval {
-        if self.is_bottom() || x.is_bottom() {
-            return Interval::bottom();
-        }
-        if let Some(shift) = x.singleton()
-            && shift.is_positive()
-            && self.lb >= Bound::Finite(Number::from(0i64))
-            && self.ub.is_finite()
-        {
-            let (lb_n, ub_n) = self.pair_number();
-            let shift_u32 = shift.narrow_to_u64() as u32;
-            return Interval::from_number_pair(&lb_n >> shift_u32, &ub_n >> shift_u32);
-        }
-        Interval::top()
-    }
-
-    pub fn ashr(&self, x: &Interval) -> Interval {
-        if self.is_bottom() || x.is_bottom() {
-            return Interval::bottom();
-        }
-        // Some crazy linux drivers generate ashr instructions with huge shifts.
-        // The limit keeps the factor within the checked 128-bit Number.
-        if let Some(factor) = shift_to_power_of_two(x, 127) {
-            return self.div(&Interval::from_number(factor));
-        }
-        Interval::top()
-    }
-
     // ========================================================================
     // Sign/zero extension
     // ========================================================================
@@ -996,15 +923,6 @@ mod tests {
     }
 
     #[test]
-    fn test_widen() {
-        let a = Interval::from_i64_pair(0, 5);
-        let b = Interval::from_i64_pair(0, 10);
-        let c = a.widen(&b);
-        assert_eq!(c.lb(), &Bound::from(0i64));
-        assert_eq!(c.ub(), &PLUS_INFINITY);
-    }
-
-    #[test]
     fn test_is_included_in() {
         let a = Interval::from_i64_pair(2, 5);
         let b = Interval::from_i64_pair(1, 10);
@@ -1101,8 +1019,5 @@ mod tests {
         // 2^k itself must fit as well.
         assert!(by(1).shl(&by(64)).is_top());
         assert!(by(1).shl(&by(128)).is_top());
-        assert_eq!(by(1).ashr(&by(126)), by(0));
-        assert!(by(1).ashr(&by(127)).is_top());
-        assert!(by(1).ashr(&by(128)).is_top());
     }
 }

@@ -320,6 +320,7 @@ impl TypeSet {
     }
 
     /// Number of types in the set.
+    #[cfg(test)]
     pub const fn len(self) -> u32 {
         self.0.count_ones()
     }

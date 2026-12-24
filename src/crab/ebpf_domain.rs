@@ -113,25 +113,10 @@ impl EbpfDomain {
         }
     }
 
-    pub fn from_parts(state: TypeToNumDomain, stack: ArrayDomain) -> Self {
-        EbpfDomain { state, stack }
-    }
-
-    pub fn top(runtime: &EbpfRuntimeConfig) -> Self {
-        let mut dom = Self::new(runtime);
-        dom.set_to_top();
-        dom
-    }
-
     pub fn bottom(runtime: &EbpfRuntimeConfig) -> Self {
         let mut dom = Self::new(runtime);
         dom.set_to_bottom();
         dom
-    }
-
-    pub fn set_to_top(&mut self) {
-        self.state.set_to_top();
-        self.stack.set_to_top();
     }
 
     pub fn set_to_bottom(&mut self) {
@@ -140,10 +125,6 @@ impl EbpfDomain {
 
     pub fn is_bottom(&self) -> bool {
         self.state.is_bottom()
-    }
-
-    pub fn is_top(&self) -> bool {
-        self.state.is_top() && self.stack.is_top()
     }
 
     // ========================================================================
@@ -353,16 +334,6 @@ impl EbpfDomain {
         registry: &mut VariableRegistry,
     ) -> Interval {
         self.get_map_field_range(map_fd_reg, ctx, registry, |m| m.value_size as i64)
-    }
-
-    /// Get the range of max_entries across all possible map fds.
-    pub fn get_map_max_entries(
-        &self,
-        map_fd_reg: &Reg,
-        ctx: &DomainContext,
-        registry: &mut VariableRegistry,
-    ) -> Interval {
-        self.get_map_field_range(map_fd_reg, ctx, registry, |m| m.max_entries as i64)
     }
 
     /// The hull of the `EbpfMapAccess` values of the maps the register may refer to.
@@ -680,7 +651,7 @@ mod tests {
     #[test]
     fn domain_constructors_honor_runtime_stack_size() {
         let default = EbpfRuntimeConfig::default();
-        let dom = EbpfDomain::top(&default);
+        let dom = EbpfDomain::new(&default);
         assert_eq!(dom.stack.total_stack_size(), default.total_stack_size());
 
         let custom = EbpfRuntimeConfig {

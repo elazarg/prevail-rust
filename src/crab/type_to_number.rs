@@ -198,24 +198,8 @@ impl TypeToNumDomain {
         }
     }
 
-    pub fn top() -> Self {
-        TypeToNumDomain {
-            types: TypeDomain::top(),
-            values: NumAbsDomain::top(),
-        }
-    }
-
     pub fn is_bottom(&self) -> bool {
         self.values.is_bottom()
-    }
-
-    pub fn is_top(&self) -> bool {
-        self.values.is_top()
-    }
-
-    pub fn set_to_top(&mut self) {
-        self.types.set_to_top();
-        self.values.set_to_top();
     }
 
     pub fn set_to_bottom(&mut self) {
@@ -581,11 +565,6 @@ impl TypeToNumDomain {
         self.types.assign_type_encoding(reg, encoding, registry);
     }
 
-    /// Convenience: assign type from register to register.
-    pub fn assign_type_from_reg(&mut self, lhs: &Reg, rhs: &Reg, registry: &mut VariableRegistry) {
-        self.types.assign_type_from_reg(lhs, rhs, registry);
-    }
-
     /// Convenience: assign type via optional variable and expression.
     pub fn assign_type_var_expr(
         &mut self,
@@ -594,17 +573,6 @@ impl TypeToNumDomain {
         registry: &mut VariableRegistry,
     ) {
         self.types.assign_type_var_expr(lhs, expr, registry);
-    }
-
-    /// Convenience: assign type of register from a type variable.
-    pub fn assign_type_from_var(
-        &mut self,
-        reg: &Reg,
-        type_var: Variable,
-        registry: &mut VariableRegistry,
-    ) {
-        let lhs = reg_type(reg, registry);
-        self.types.assign_type_var(lhs, type_var, registry);
     }
 
     /// Convenience: assign type via optional expression.

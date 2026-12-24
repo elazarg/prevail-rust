@@ -305,6 +305,7 @@ impl SplitDBM {
         self.g.size()
     }
 
+    #[cfg(test)]
     pub fn num_edges(&self) -> usize {
         self.g.num_edges()
     }

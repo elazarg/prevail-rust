@@ -46,10 +46,12 @@ impl BitsetDomain {
         self.bits.len()
     }
 
+    #[cfg(test)]
     pub fn set_to_top(&mut self) {
         self.bits.insert_range(..);
     }
 
+    #[cfg(test)]
     pub fn set_to_bottom(&mut self) {
         self.bits.clear();
     }

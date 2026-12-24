@@ -45,8 +45,6 @@ pub enum BitwiseBinOp {
     OR,
     XOR,
     SHL,
-    LSHR,
-    ASHR,
 }
 
 /// Unified binary operation type (replaces C++ `std::variant<ArithBinOp, SignedArithBinOp, BitwiseBinOp>`).
@@ -175,30 +173,12 @@ impl FiniteDomain {
         Self::new()
     }
 
-    pub fn set_to_top(&mut self) {
-        self.dom.set_to_top();
-    }
-
-    pub fn is_top(&self) -> bool {
-        self.dom.is_top()
-    }
-
-    pub fn zone(&self) -> &ZoneDomain {
-        &self.dom
-    }
-
     // ========================================================================
     // Lattice operations (delegated to ZoneDomain)
     // ========================================================================
 
     pub fn is_included_in(&self, other: &FiniteDomain) -> bool {
         self.dom.is_included_in(&other.dom)
-    }
-
-    pub fn join(&self, other: &FiniteDomain) -> FiniteDomain {
-        FiniteDomain {
-            dom: self.dom.join(&other.dom),
-        }
     }
 
     pub fn join_assign(&mut self, other: &FiniteDomain) {
@@ -1407,10 +1387,7 @@ impl FiniteDomain {
     ) {
         let yi = self.dom.eval_interval_var(y, reg);
         let mut zi = self.dom.eval_interval_var(z, reg);
-        if matches!(
-            op,
-            BitwiseBinOp::SHL | BitwiseBinOp::LSHR | BitwiseBinOp::ASHR
-        ) {
+        if matches!(op, BitwiseBinOp::SHL) {
             zi.mask_shift_count(finite_width);
         }
         let mut xi = match op {
@@ -1418,8 +1395,6 @@ impl FiniteDomain {
             BitwiseBinOp::OR => yi.bitwise_or(&zi),
             BitwiseBinOp::XOR => yi.bitwise_xor(&zi),
             BitwiseBinOp::SHL => yi.shl(&zi),
-            BitwiseBinOp::LSHR => yi.lshr(&zi),
-            BitwiseBinOp::ASHR => yi.ashr(&zi),
         };
         xi.mask_value(finite_width);
         self.dom.set(x, &xi, reg);
@@ -1436,10 +1411,7 @@ impl FiniteDomain {
     ) {
         let yi = self.dom.eval_interval_var(y, reg);
         let mut zi = Interval::from_number(k.cast_to_unsigned_width(64));
-        if matches!(
-            op,
-            BitwiseBinOp::SHL | BitwiseBinOp::LSHR | BitwiseBinOp::ASHR
-        ) {
+        if matches!(op, BitwiseBinOp::SHL) {
             zi.mask_shift_count(finite_width);
         }
         let mut xi = match op {
@@ -1447,8 +1419,6 @@ impl FiniteDomain {
             BitwiseBinOp::OR => yi.bitwise_or(&zi),
             BitwiseBinOp::XOR => yi.bitwise_xor(&zi),
             BitwiseBinOp::SHL => yi.shl(&zi),
-            BitwiseBinOp::LSHR => yi.lshr(&zi),
-            BitwiseBinOp::ASHR => yi.ashr(&zi),
         };
         xi.mask_value(finite_width);
         self.dom.set(x, &xi, reg);
@@ -1646,18 +1616,6 @@ impl FiniteDomain {
         );
     }
 
-    pub fn sub_num(&mut self, lhs: Variable, op2: &Number, reg: &VariableRegistry) {
-        self.apply_signed_var_num(
-            FiniteBinOp::Arith(ArithBinOp::SUB),
-            lhs,
-            lhs,
-            lhs,
-            op2,
-            0,
-            reg,
-        );
-    }
-
     pub fn add_overflow_var(
         &mut self,
         lhss: Variable,
@@ -1720,30 +1678,6 @@ impl FiniteDomain {
             lhsu
         };
         self.apply_signed_var_var(
-            FiniteBinOp::Arith(ArithBinOp::SUB),
-            lhss,
-            lhsu,
-            y,
-            op2,
-            finite_width,
-            reg,
-        );
-    }
-
-    pub fn sub_overflow_num(
-        &mut self,
-        lhss: Variable,
-        lhsu: Variable,
-        op2: &Number,
-        finite_width: i32,
-        reg: &VariableRegistry,
-    ) {
-        let y = if !self.eval_interval(lhss, reg).is_top() {
-            lhss
-        } else {
-            lhsu
-        };
-        self.apply_signed_var_num(
             FiniteBinOp::Arith(ArithBinOp::SUB),
             lhss,
             lhsu,
@@ -2305,10 +2239,6 @@ impl FiniteDomain {
 
     pub fn rename(&mut self, renaming: &[(Variable, Variable)]) {
         self.dom.rename(renaming);
-    }
-
-    pub fn size(&self) -> (usize, usize) {
-        self.dom.size()
     }
 
     pub fn intersect(&self, cst: &LinearConstraint, reg: &VariableRegistry) -> bool {

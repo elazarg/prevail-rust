@@ -70,23 +70,8 @@ impl ZoneDomain {
         }
     }
 
-    pub fn set_to_top(&mut self) {
-        self.core = SplitDBM::new();
-        self.vert_map.clear();
-        self.rev_map.clear();
-        self.rev_map.push(None);
-    }
-
-    pub fn top() -> Self {
-        Self::new()
-    }
-
     pub fn is_top(&self) -> bool {
         self.core.is_top()
-    }
-
-    pub fn size(&self) -> (usize, usize) {
-        (self.core.graph_size(), self.core.num_edges())
     }
 
     // ========================================================================
@@ -599,12 +584,9 @@ impl ZoneDomain {
         self.normalize();
     }
 
+    #[cfg(test)]
     pub fn assign_variable(&mut self, x: Variable, v: Variable, registry: &VariableRegistry) {
         self.assign(x, &LinearExpression::from(v), registry);
-    }
-
-    pub fn assign_number(&mut self, x: Variable, n: i64, registry: &VariableRegistry) {
-        self.assign(x, &LinearExpression::from(n), registry);
     }
 
     pub fn set(&mut self, x: Variable, intv: &Interval, registry: &VariableRegistry) {
@@ -746,18 +728,6 @@ impl ZoneDomain {
         self.get_interval(v, registry)
     }
 
-    pub fn forget(&mut self, variables: &[Variable]) {
-        if self.is_top() {
-            return;
-        }
-        for &v in variables {
-            if self.vert_map.contains_key(&v) {
-                self.havoc(v);
-            }
-        }
-        self.normalize();
-    }
-
     /// Relabel variables in-place. The DBM graph and its edges are unchanged —
     /// only the Variable labels attached to vertices are swapped. Used by the
     /// callee-saved register restore so that zone relationships (e.g. between
@@ -852,16 +822,6 @@ impl ZoneDomain {
 
     fn entail_aux(&self, cst: &LinearConstraint, registry: &VariableRegistry) -> bool {
         !self.clone().add_constraint(&cst.negate(), registry)
-    }
-
-    pub fn implies(
-        &self,
-        premise: &LinearConstraint,
-        conclusion: &LinearConstraint,
-        registry: &VariableRegistry,
-    ) -> bool {
-        let mut result = self.clone();
-        !result.add_constraint(premise, registry) || result.entail(conclusion, registry)
     }
 
     // ========================================================================
