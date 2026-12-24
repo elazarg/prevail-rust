@@ -13,9 +13,9 @@ use prevail::crab::interval::Interval;
 use prevail::verify::Analysis;
 
 fn assert_exits_with(analysis: &Analysis, expected: i64) {
-    let error = analysis.result.find_first_error();
+    let error = analysis.first_error();
     assert!(analysis.passed(), "not verified: {error:?}");
-    assert_eq!(analysis.result.exit_value, Interval::from_i64(expected));
+    assert_eq!(*analysis.exit_value(), Interval::from_i64(expected));
 }
 
 /// `sub` (ALU64) with an immediate that sign-extends to i32::MIN.

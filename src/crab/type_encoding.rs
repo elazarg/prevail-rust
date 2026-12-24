@@ -120,10 +120,9 @@ pub fn iterate_kinds(lb: DataKind, ub: DataKind) -> Vec<DataKind> {
 
 /// eBPF type encoding values.
 ///
-/// Values are 0..11, one per bit position in [`TypeSet`].
+/// Values are 0..11, one per bit position in a set of types.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[expect(clippy::enum_variant_names)] // T_ prefix matches upstream C++ naming.
 pub enum TypeEncoding {
     TUninit = 0,
     TMapPrograms = 1,
@@ -244,7 +243,7 @@ pub fn typeset_to_string(items: &[TypeEncoding]) -> String {
 /// `type_to_bit`). This provides a non-convex representation of type sets,
 /// unlike the zone domain's interval-based encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct TypeSet(u16);
+pub(crate) struct TypeSet(u16);
 
 /// Map a `TypeEncoding` to its bit position (0..7).
 pub(crate) const fn type_to_bit(te: TypeEncoding) -> u8 {
@@ -342,7 +341,7 @@ impl TypeSet {
 }
 
 /// Iterator over the types in a `TypeSet`.
-pub struct TypeSetIter(u16);
+pub(crate) struct TypeSetIter(u16);
 
 impl Iterator for TypeSetIter {
     type Item = TypeEncoding;
@@ -458,7 +457,7 @@ impl TypeGroup {
     }
 
     /// Convert this type group to the corresponding `TypeSet`.
-    pub fn to_typeset(self) -> TypeSet {
+    pub(crate) fn to_typeset(self) -> TypeSet {
         use TypeEncoding::*;
         match self {
             TypeGroup::Number => TypeSet::singleton(TNum),

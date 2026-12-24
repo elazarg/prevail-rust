@@ -18,7 +18,7 @@ use crate::spec::ebpf_base::EbpfReturnType;
 use crate::spec::type_descriptors::ProgramInfo;
 use crate::spec::vm_isa::*;
 
-pub use crate::linux::linux_platform::conformance_groups;
+use crate::linux::linux_platform::conformance_groups;
 
 /// `rX <op>= 32` on 64 bits.
 fn shift32(dst: Reg, op: BinOp) -> Instruction {
@@ -1189,7 +1189,7 @@ pub fn unmarshal(
 use crate::ir::call_proto::{self, ArgOutcome, ReturnTypeOutcome};
 
 /// Whether a helper of this return type, if it succeeds, does not return to its caller.
-pub fn is_tail_call_return_type(return_type: EbpfReturnType) -> bool {
+pub(crate) fn is_tail_call_return_type(return_type: EbpfReturnType) -> bool {
     matches!(
         return_type,
         EbpfReturnType::IntegerOrNoReturnIfSucceed | EbpfReturnType::VoidOrNoReturnIfSucceed
@@ -1199,7 +1199,7 @@ pub fn is_tail_call_return_type(return_type: EbpfReturnType) -> bool {
 /// Convert a helper function id + platform into a `Call` instruction.
 ///
 /// Mirrors C++ `make_call(int imm, const ebpf_platform_t& platform)`.
-pub fn make_call(imm: i32, platform: &dyn EbpfPlatform) -> Call {
+pub(crate) fn make_call(imm: i32, platform: &dyn EbpfPlatform) -> Call {
     make_call_result(imm, platform).unwrap_or_else(|msg| panic!("{msg}"))
 }
 
@@ -1208,7 +1208,7 @@ pub fn make_call(imm: i32, platform: &dyn EbpfPlatform) -> Call {
 /// This keeps C++ parity where unsupported helpers trigger an exception while
 /// still allowing Rust callers to propagate a structured error instead of
 /// aborting.
-pub fn make_call_result(imm: i32, platform: &dyn EbpfPlatform) -> Result<Call, String> {
+pub(crate) fn make_call_result(imm: i32, platform: &dyn EbpfPlatform) -> Result<Call, String> {
     // Use the fallible lookup so an out-of-range helper id yields a structured
     // error rather than aborting via the panicking `get_helper_prototype`.
     let proto = platform

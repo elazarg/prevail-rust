@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::cfg::label::Label;
-use crate::crab::ebpf_domain::{EbpfDomain, VerificationError};
+use crate::crab::ebpf_domain::EbpfDomain;
+pub use crate::crab::ebpf_domain::VerificationError;
 use crate::crab::interval::Interval;
 use crate::crab::string_constraints::StringInvariant;
 use crate::crab::var_registry::VariableRegistry;
@@ -73,7 +74,7 @@ pub struct ObservationCheckResult {
 /// Dependencies of an instruction: what registers and stack locations it reads/writes.
 /// Populated during forward analysis when `collect_instruction_deps` is enabled.
 #[derive(Clone, Debug, Default)]
-pub struct InstructionDeps {
+pub(crate) struct InstructionDeps {
     pub regs_read: BTreeSet<Reg>,
     pub regs_written: BTreeSet<Reg>,
     /// Registers killed/overwritten without reading (e.g., R1–R5 after call).
@@ -103,7 +104,7 @@ pub struct RelevantState {
 
 impl RelevantState {
     /// Construct an empty relevance set bound to the configured stack size.
-    pub fn new(runtime: &EbpfRuntimeConfig) -> Self {
+    pub(crate) fn new(runtime: &EbpfRuntimeConfig) -> Self {
         Self {
             total_stack_size: runtime.total_stack_size(),
             registers: BTreeSet::new(),
@@ -113,7 +114,7 @@ impl RelevantState {
 
     /// Union another relevance set into this one (registers + stack offsets).
     /// `total_stack_size` is invariant within an analysis and not touched.
-    pub fn merge(&mut self, other: &RelevantState) {
+    pub(crate) fn merge(&mut self, other: &RelevantState) {
         self.registers.extend(other.registers.iter().copied());
         self.stack_offsets
             .extend(other.stack_offsets.iter().copied());
@@ -121,7 +122,7 @@ impl RelevantState {
 
     /// Number of tracked registers + stack offsets; used to detect "no new
     /// relevance added" against a prior snapshot.
-    pub fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         self.registers.len() + self.stack_offsets.len()
     }
 
@@ -133,7 +134,7 @@ impl RelevantState {
     /// - `s[(\d+)...(\d+)]` — stack range references
     /// - `s[(\d+)].` — single stack slot references
     /// - `packet_size`, `meta_offset` — always relevant
-    pub fn is_relevant_constraint(&self, constraint: &str) -> bool {
+    pub(crate) fn is_relevant_constraint(&self, constraint: &str) -> bool {
         let total_stack_size = self.total_stack_size;
         let mut parsed_any_pattern = false;
         let bytes = constraint.as_bytes();
@@ -287,7 +288,7 @@ impl Default for SliceParams {
 
 /// Per-label invariant pair: the abstract state before and after the instruction,
 /// together with any verification error discovered at that label.
-pub struct InvariantMapPair {
+pub(crate) struct InvariantMapPair {
     pub pre: EbpfDomain,
     pub error: Option<VerificationError>,
     pub post: EbpfDomain,
@@ -300,7 +301,7 @@ pub struct InvariantMapPair {
 // ============================================================================
 
 /// The result of running the forward fixpoint analysis on an eBPF program.
-pub struct AnalysisResult {
+pub(crate) struct AnalysisResult {
     /// Map from label to pre/post invariant pair and optional error.
     pub invariants: BTreeMap<Label, InvariantMapPair>,
     /// Whether the analysis found a fatal error.
@@ -323,16 +324,6 @@ impl AnalysisResult {
             max_call_depth: 0,
             exit_value: Interval::top(),
         }
-    }
-
-    /// Return the post-invariant at `label` as a human-readable string set.
-    ///
-    /// Panics if `label` is not in the invariant map.
-    pub fn invariant_at(&self, label: &Label, registry: &VariableRegistry) -> StringInvariant {
-        self.invariants
-            .get(label)
-            .map(|pair| pair.post.to_set(registry))
-            .unwrap_or_else(|| panic!("Label {label} not found in invariant map"))
     }
 
     /// Find the first verification error among reachable labels.
@@ -426,47 +417,6 @@ impl AnalysisResult {
                 }
             }
         }
-    }
-
-    /// Convenience: is the observation consistent with the pre-invariant at `label`?
-    pub fn is_consistent_before(
-        &self,
-        label: &Label,
-        observation: &StringInvariant,
-        ctx: &crate::crab::ebpf_domain::DomainContext,
-        registry: &mut VariableRegistry,
-    ) -> bool {
-        self.is_consistent_at(label, InvariantPoint::Pre, observation, ctx, registry)
-    }
-
-    /// Convenience: is the observation consistent with the post-invariant at `label`?
-    pub fn is_consistent_after(
-        &self,
-        label: &Label,
-        observation: &StringInvariant,
-        ctx: &crate::crab::ebpf_domain::DomainContext,
-        registry: &mut VariableRegistry,
-    ) -> bool {
-        self.is_consistent_at(label, InvariantPoint::Post, observation, ctx, registry)
-    }
-
-    fn is_consistent_at(
-        &self,
-        label: &Label,
-        point: InvariantPoint,
-        observation: &StringInvariant,
-        ctx: &crate::crab::ebpf_domain::DomainContext,
-        registry: &mut VariableRegistry,
-    ) -> bool {
-        self.check_observation_at_label(
-            label,
-            point,
-            observation,
-            ObservationCheckMode::Consistent,
-            ctx,
-            registry,
-        )
-        .ok
     }
 
     /// Compute a backward slice from an arbitrary label with a given seed relevance.
@@ -789,7 +739,7 @@ impl Default for AnalysisResult {
 ///
 /// `pre_state` is the abstract state before the instruction, used to resolve
 /// derived stack pointers (registers typed as T_STACK with a known offset).
-pub fn extract_instruction_deps(
+pub(crate) fn extract_instruction_deps(
     ins: &Instruction,
     pre_state: &EbpfDomain,
     runtime: &EbpfRuntimeConfig,
@@ -943,7 +893,7 @@ pub fn extract_instruction_deps(
 
 /// Extract the registers referenced by an assertion.
 /// Used to seed backward slicing from the point of failure.
-pub fn extract_assertion_registers(assertion: &Assertion) -> BTreeSet<Reg> {
+pub(crate) fn extract_assertion_registers(assertion: &Assertion) -> BTreeSet<Reg> {
     match assertion {
         Assertion::Comparable(c) => BTreeSet::from([c.r1, c.r2]),
         Assertion::Addable(a) => BTreeSet::from([a.ptr, a.num]),

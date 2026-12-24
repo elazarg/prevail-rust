@@ -197,7 +197,7 @@ const MT_GENERIC: u64 = MT_HASH
 // 212 entries, indexed 0..211, matching the C++ `prototypes[]` array.
 // Each entry corresponds to a BPF helper function ID.
 
-pub static PROTOTYPES: [HelperPrototype; 212] = [
+pub(crate) static PROTOTYPES: [HelperPrototype; 212] = [
     // 0: unspec
     proto!("unspec", RET_UNSUPPORTED),
     // 1: map_lookup_elem
@@ -1478,7 +1478,7 @@ pub static PROTOTYPES: [HelperPrototype; 212] = [
 /// Return the prototype for BPF helper `n`.
 ///
 /// Panics if `n` is out of range.
-pub fn get_helper_prototype(n: i32) -> &'static HelperPrototype {
+pub(crate) fn get_helper_prototype(n: i32) -> &'static HelperPrototype {
     assert!(
         (0..PROTOTYPES.len() as i32).contains(&n),
         "helper id {n} out of range"
@@ -1491,7 +1491,7 @@ pub fn get_helper_prototype(n: i32) -> &'static HelperPrototype {
 /// Mirrors the C++ `get_helper_prototype_linux` post-change behavior of
 /// returning a default (empty-named) prototype rather than throwing for
 /// unknown helper ids.
-pub fn try_get_helper_prototype(n: i32) -> Option<&'static HelperPrototype> {
+pub(crate) fn try_get_helper_prototype(n: i32) -> Option<&'static HelperPrototype> {
     if (0..PROTOTYPES.len() as i32).contains(&n) {
         Some(&PROTOTYPES[n as usize])
     } else {
@@ -1502,7 +1502,7 @@ pub fn try_get_helper_prototype(n: i32) -> Option<&'static HelperPrototype> {
 /// Resolve a helper function by name, returning its index in the prototype table.
 ///
 /// Strips `bpf_` or `ebpf_` prefix before matching against prototype names.
-pub fn resolve_helper_id(name: &str) -> Option<i32> {
+pub(crate) fn resolve_helper_id(name: &str) -> Option<i32> {
     let candidate = if let Some(rest) = name.strip_prefix("bpf_") {
         rest
     } else if let Some(rest) = name.strip_prefix("ebpf_") {
@@ -2283,7 +2283,7 @@ fn is_helper_offered_to(id: i32, program_type_name: &str) -> bool {
 /// - Linux does not offer it to the program type,
 /// - it may sleep and the program may not, or
 /// - it requires a specific context descriptor that is not the program type's.
-pub fn is_helper_usable(n: i32, program_type: &EbpfProgramType) -> bool {
+pub(crate) fn is_helper_usable(n: i32, program_type: &EbpfProgramType) -> bool {
     if n < 0 || n >= PROTOTYPES.len() as i32 {
         return false;
     }

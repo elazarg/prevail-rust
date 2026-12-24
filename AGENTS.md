@@ -53,6 +53,8 @@ upstream parity testing, performance profiling, and upstream sync workflow.
 - **Use Rust idioms:** Prefer enums over integer constants, `Result`/`Option` over sentinel values, traits over inheritance hierarchies, newtypes for domain-specific values.
 - **Review for soundness.** Before finishing a change, walk through the modified control-flow and data-flow manually to ensure no unsound analysis paths were introduced.
 
+- **Public is what a user needs** to load a program, state options, describe a platform, verify, and read the answer. The abstract domains and the analysis are `pub(crate)`, which lets the compiler report what nothing uses. A public item mentions only types that are public themselves; `#![deny(unnameable_types)]` in `src/lib.rs` checks this.
+
 ## Working efficiently
 - When touching YAML-driven fixtures, update schemas in `tests/upstream/test-schema.yaml` if new fields are introduced.
 - Keep runtime/tooling flags documented by updating `README.md` if you introduce new CLI options.

@@ -11,7 +11,6 @@ use std::io::{self, Write};
 
 use crate::cfg::label::{Label, Pc};
 use crate::crab::type_encoding::TypeGroup;
-use crate::crab::var_registry::VariableRegistry;
 use crate::ir::syntax::{
     AccessType, Addable, ArgPair, ArgPairKind, ArgSingle, ArgSingleKind, Assertion, Assume, Atomic,
     AtomicOp, Bin, BinOp, BoundedLoopCount, BtfLineInfo, Call, CallBtf, CallLocal, Callx,
@@ -125,7 +124,7 @@ fn reg_name(reg: &Reg, is64: bool) -> String {
 }
 
 /// Returns the instruction size in 8-byte units. LDDW is 2; everything else is 1.
-pub fn instruction_size(ins: &Instruction) -> Pc {
+pub(crate) fn instruction_size(ins: &Instruction) -> Pc {
     match ins {
         Instruction::LoadMapFd(_) | Instruction::LoadMapAddress(_) | Instruction::LoadPseudo(_) => {
             2
@@ -404,8 +403,7 @@ impl fmt::Display for Exit {
 }
 
 impl fmt::Display for Jmp {
-    /// Standalone jump (no offset calculation). To print with an offset, use
-    /// [`fmt_jmp_with_offset`].
+    /// A jump on its own, with its target as a label. A listing prints the offset instead.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(cond) = &self.cond {
             write!(f, "if ")?;
@@ -417,7 +415,11 @@ impl fmt::Display for Jmp {
 }
 
 /// Format a jump instruction with a relative offset (used in sequential disassembly).
-pub fn fmt_jmp_with_offset(jmp: &Jmp, offset: i32, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+pub(crate) fn fmt_jmp_with_offset(
+    jmp: &Jmp,
+    offset: i32,
+    f: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
     let sign = if offset > 0 { "+" } else { "" };
     let target = format!("{sign}{offset} <{}>", jmp.target);
 
@@ -870,11 +872,12 @@ use std::collections::BTreeSet;
 use std::fs::File;
 
 use crate::cfg::graph::{Cfg, collect_basic_blocks};
-use crate::crab::ebpf_domain::{EbpfDomain, VerificationError};
+use crate::crab::ebpf_domain::EbpfDomain;
 use crate::ir::program::Program;
-use crate::result::AnalysisResult;
+use crate::result::VerificationError;
 use crate::spec::config::VerbosityOptions;
 use crate::spec::type_descriptors::ProgramInfo;
+use crate::verify::Analysis;
 
 /// Print a set of labels joined by commas, preceded by a direction tag.
 fn print_labels(out: &mut dyn Write, direction: &str, labels: &BTreeSet<Label>) -> io::Result<()> {
@@ -976,13 +979,11 @@ pub fn print_program(
 /// Stops at the first verification error encountered.
 pub fn print_invariants(
     out: &mut dyn Write,
-    prog: &Program,
-    info: &ProgramInfo,
+    analysis: &Analysis,
     verbosity: &VerbosityOptions,
-    result: &AnalysisResult,
-    registry: &VariableRegistry,
 ) -> io::Result<()> {
-    let mut line_info = LineInfoPrinter::new(info, verbosity);
+    let (prog, result, registry) = (analysis.program(), &analysis.result, &analysis.registry);
+    let mut line_info = LineInfoPrinter::new(analysis.info(), verbosity);
     for bb in &collect_basic_blocks(prog.cfg(), verbosity.simplify) {
         let Some(first_inv) = result.invariants.get(bb.first_label()) else {
             continue;
@@ -1042,12 +1043,8 @@ pub fn print_dot_to_file(prog: &Program, outfile: &str) -> io::Result<()> {
 }
 
 /// Print all unreachable code paths found by the analysis.
-pub fn print_unreachable(
-    out: &mut dyn Write,
-    prog: &Program,
-    result: &AnalysisResult,
-) -> io::Result<()> {
-    for (label, notes) in result.find_unreachable(prog.instructions()) {
+pub fn print_unreachable(out: &mut dyn Write, analysis: &Analysis) -> io::Result<()> {
+    for (label, notes) in analysis.unreachable() {
         for msg in &notes {
             writeln!(out, "{label}: {msg}")?;
         }
@@ -1082,17 +1079,15 @@ use crate::result::{FailureSlice, RelevantState, extract_assertion_registers};
 /// With `verbosity.compact_slice`, skip invariant output and only show
 /// instructions. When `relevance` is provided, only show assertions involving
 /// relevant registers.
-#[expect(clippy::too_many_arguments)]
-pub fn print_invariants_filtered(
+fn print_invariants_filtered(
     out: &mut dyn Write,
-    prog: &Program,
-    info: &ProgramInfo,
+    analysis: &Analysis,
     verbosity: &VerbosityOptions,
-    result: &AnalysisResult,
-    registry: &VariableRegistry,
     filter: &BTreeSet<Label>,
     relevance: Option<&BTreeMap<Label, RelevantState>>,
 ) -> io::Result<()> {
+    let (prog, result, registry) = (analysis.program(), &analysis.result, &analysis.registry);
+    let info = analysis.info();
     let compact = verbosity.compact_slice;
     let basic_blocks = collect_basic_blocks(prog.cfg(), verbosity.simplify);
 
@@ -1294,13 +1289,11 @@ pub fn print_invariants_filtered(
 /// Print all failure slices in a structured diagnostic format.
 pub fn print_failure_slices(
     out: &mut dyn Write,
-    prog: &Program,
-    info: &ProgramInfo,
+    analysis: &Analysis,
     verbosity: &VerbosityOptions,
-    result: &AnalysisResult,
-    registry: &VariableRegistry,
     slices: &[FailureSlice],
 ) -> io::Result<()> {
+    let prog = analysis.program();
     if slices.is_empty() {
         writeln!(out, "No verification failures found.")?;
         return Ok(());
@@ -1423,11 +1416,8 @@ pub fn print_failure_slices(
         writeln!(out, "[CAUSAL TRACE]")?;
         print_invariants_filtered(
             out,
-            prog,
-            info,
+            analysis,
             verbosity,
-            result,
-            registry,
             &slice.impacted_labels(),
             Some(&slice.relevance),
         )?;

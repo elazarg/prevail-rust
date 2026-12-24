@@ -19,10 +19,12 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::cfg::label::Label;
 use crate::crab::ebpf_domain::DomainContext;
+use crate::crab::interval::Interval;
 use crate::crab::string_constraints::StringInvariant;
 use crate::crab::var_registry::VariableRegistry;
 use crate::fwd_analyzer;
@@ -31,7 +33,7 @@ use crate::ir::unmarshal::{UnmarshalError, unmarshal};
 use crate::platform::EbpfPlatform;
 use crate::result::{
     AnalysisResult, FailureSlice, InvariantPoint, ObservationCheckMode, ObservationCheckResult,
-    SliceParams,
+    SliceParams, VerificationError,
 };
 use crate::spec::config::{EbpfVerifierOptions, RuntimeInputError};
 use crate::spec::type_descriptors::ProgramInfo;
@@ -78,10 +80,10 @@ pub fn verify<'a>(
 
 /// A program with what the analysis found out about it.
 pub struct Analysis<'a> {
-    pub program: Program,
-    pub result: AnalysisResult,
+    program: Program,
+    pub(crate) result: AnalysisResult,
     /// Names the variables in the invariants of `result`.
-    pub registry: VariableRegistry,
+    pub(crate) registry: VariableRegistry,
     info: &'a ProgramInfo,
     platform: &'a dyn EbpfPlatform,
     options: &'a EbpfVerifierOptions,
@@ -142,9 +144,53 @@ impl<'a> Analysis<'a> {
         !self.result.failed
     }
 
+    /// The first instruction that could not be proven safe.
+    pub fn first_error(&self) -> Option<VerificationError> {
+        self.result.find_first_error()
+    }
+
+    /// The values that the program may return.
+    pub fn exit_value(&self) -> &Interval {
+        &self.result.exit_value
+    }
+
+    /// A bound on the iterations of one run, added up over all loops: `i32::MAX` if none is known, 0
+    /// if the program has no loop. It is computed only with
+    /// [`EbpfRuntimeConfig::check_for_termination`](crate::spec::config::EbpfRuntimeConfig).
+    pub fn max_loop_count(&self) -> i32 {
+        self.result.max_loop_count
+    }
+
+    /// The deepest nesting of calls between functions of the program: 0 if there are none.
+    pub fn max_call_depth(&self) -> i32 {
+        self.result.max_call_depth
+    }
+
+    /// The program that was analyzed.
+    pub fn program(&self) -> &Program {
+        &self.program
+    }
+
     /// The metadata that the program was analyzed with.
     pub fn info(&self) -> &'a ProgramInfo {
         self.info
+    }
+
+    /// What is known on every path before or after the instruction at `label`, or `None` if the
+    /// program has no such label.
+    pub fn invariant_at(&self, label: &Label, point: InvariantPoint) -> Option<StringInvariant> {
+        let pair = self.result.invariants.get(label)?;
+        let state = match point {
+            InvariantPoint::Pre => &pair.pre,
+            InvariantPoint::Post => &pair.post,
+        };
+        Some(state.to_set(&self.registry))
+    }
+
+    /// The conditions that never hold where they are tested, each with a message. The code behind
+    /// them is not analyzed.
+    pub fn unreachable(&self) -> BTreeMap<Label, Vec<String>> {
+        self.result.find_unreachable(self.program.instructions())
     }
 
     /// Whether `constraints` hold at a point of the program, in the sense that `mode` states.

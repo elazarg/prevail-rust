@@ -79,7 +79,7 @@ impl Label {
     }
 
     /// Create a jump label from a source label to a target label.
-    pub fn make_jump(src_label: &Label, target_label: &Label) -> Label {
+    pub(crate) fn make_jump(src_label: &Label, target_label: &Label) -> Label {
         Label {
             stack_frame_prefix: target_label.stack_frame_prefix.clone(),
             from: src_label.from,
@@ -89,7 +89,7 @@ impl Label {
     }
 
     /// Create a label for incrementing a loop counter.
-    pub fn make_increment_counter(label: &Label) -> Label {
+    pub(crate) fn make_increment_counter(label: &Label) -> Label {
         Label {
             stack_frame_prefix: label.stack_frame_prefix.clone(),
             from: label.from,

@@ -47,7 +47,7 @@ pub enum EbpfArgumentType {
     PtrToStack = 12,
     PtrToStackOrNull = 13,
     PtrToCtxOrNull = 14,
-    /// Same as [`PtrToWritableMem`], except the pointer may be null when the
+    /// Same as [`Self::PtrToWritableMem`], except the pointer may be null when the
     /// paired size argument is zero.
     PtrToWritableMemOrNull = 15,
     PtrToBtfIdSockCommon = 17,
@@ -70,7 +70,7 @@ pub enum EbpfArgumentType {
     /// In/out memory: must have been initialized, and the helper may overwrite any
     /// part of it.
     PtrToReadWriteMem = 34,
-    /// Same as [`PtrToReadWriteMem`], except the pointer may be null when the
+    /// Same as [`Self::PtrToReadWriteMem`], except the pointer may be null when the
     /// paired size is zero.
     PtrToReadWriteMemOrNull = 35,
 }

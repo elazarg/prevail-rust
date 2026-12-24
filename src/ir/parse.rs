@@ -756,7 +756,7 @@ fn special_var(s: &str, registry: &mut VariableRegistry) -> Variable {
 // ---------------------------------------------------------------------------
 
 /// Parsed type and value constraints from a set of string constraints.
-pub struct TypeValueConstraints {
+pub(crate) struct TypeValueConstraints {
     /// Type equality constraints: `(v1, v2)` means `v1.type = v2.type`.
     pub type_equalities: Vec<(Variable, Variable)>,
     /// Direct TypeSet restrictions for type variables.
@@ -773,7 +773,7 @@ pub struct TypeValueConstraints {
 ///
 /// `constraints` is a set of strings like `"r0.type=number"`, `"r1.svalue=42"`, etc.
 /// `numeric_ranges` is populated with `Interval` values for stack numeric-typed ranges.
-pub fn parse_linear_constraints(
+pub(crate) fn parse_linear_constraints(
     constraints: &BTreeSet<String>,
     numeric_ranges: &mut Vec<Interval>,
     registry: &mut VariableRegistry,

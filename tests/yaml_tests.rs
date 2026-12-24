@@ -598,18 +598,15 @@ fn run_test_case(test_case: &TestCase, platform: &TestPlatform) -> Option<Failur
 
     // Collect actual post-invariant
     let actual_post = analysis
-        .result
-        .invariant_at(&Label::exit(), &analysis.registry);
+        .invariant_at(&Label::exit(), InvariantPoint::Post)
+        .expect("every program has an exit");
 
     // Collect actual messages
     let mut actual_messages = BTreeSet::new();
-    if let Some(error) = analysis.result.find_first_error() {
+    if let Some(error) = analysis.first_error() {
         actual_messages.insert(error.to_string());
     }
-    for (_label, msgs) in analysis
-        .result
-        .find_unreachable(analysis.program.instructions())
-    {
+    for (_label, msgs) in analysis.unreachable() {
         for msg in msgs {
             actual_messages.insert(msg);
         }

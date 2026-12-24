@@ -210,7 +210,7 @@ pub fn cfg_from_adjacency_list(adj: &[(Label, Vec<Label>)]) -> Cfg {
 
 /// A basic block: a maximal sequence of labels with single-entry/single-exit flow.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BasicBlock {
+pub(crate) struct BasicBlock {
     labels: Vec<Label>,
 }
 

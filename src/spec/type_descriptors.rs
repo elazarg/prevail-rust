@@ -230,7 +230,7 @@ pub struct EbpfFieldRange {
 /// A range of `hidden` that cuts through a field, or names none, and an offset of
 /// `writable` at which no visible field starts, are mistakes in the table: they make the
 /// call panic, so a table built at compile time does not compile.
-pub const fn select_fields<const N: usize>(
+pub(crate) const fn select_fields<const N: usize>(
     mut fields: [EbpfStructFieldDescriptor; N],
     hidden: &[EbpfFieldRange],
     writable: &[i32],
@@ -274,7 +274,7 @@ pub const fn select_fields<const N: usize>(
 }
 
 /// The fields of `first` followed by those of `second`. `L` must be `N + M`.
-pub const fn join_fields<const N: usize, const M: usize, const L: usize>(
+pub(crate) const fn join_fields<const N: usize, const M: usize, const L: usize>(
     first: [EbpfStructFieldDescriptor; N],
     second: [EbpfStructFieldDescriptor; M],
 ) -> [EbpfStructFieldDescriptor; L] {

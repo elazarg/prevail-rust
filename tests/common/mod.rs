@@ -113,14 +113,6 @@ pub fn analyze_asm_with(asm: &str, options: EbpfVerifierOptions) -> Analysis<'st
 /// The invariants of a program as `-v` prints them.
 pub fn printed_invariants(analysis: &Analysis, verbosity: &VerbosityOptions) -> String {
     let mut out = Vec::new();
-    printing::print_invariants(
-        &mut out,
-        &analysis.program,
-        analysis.info(),
-        verbosity,
-        &analysis.result,
-        &analysis.registry,
-    )
-    .expect("print_invariants failed");
+    printing::print_invariants(&mut out, analysis, verbosity).expect("print_invariants failed");
     String::from_utf8(out).expect("non-UTF-8 output")
 }

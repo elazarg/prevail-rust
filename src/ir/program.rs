@@ -18,7 +18,8 @@ use crate::ir::syntax::{
     Instruction, InstructionSeq, LoadMapAddress, LoadMapFd, LoadPseudo, Mem, PseudoAddressKind, Un,
     UnOp, Undefined,
 };
-use crate::ir::unmarshal::{conformance_groups, is_tail_call_return_type};
+use crate::ir::unmarshal::is_tail_call_return_type;
+use crate::linux::linux_platform::conformance_groups;
 use crate::platform::EbpfPlatform;
 use crate::spec::config::{EbpfRuntimeConfig, EbpfVerifierOptions};
 use crate::spec::type_descriptors::{
@@ -77,7 +78,7 @@ fn is_tail_call_site(
 /// Why a tail call made by a function at `call_stack_depth` (1 for the entry function) is refused,
 /// if it is: its callers' frames hold `EbpfRuntimeConfig::TAIL_CALL_CALLER_STACK_LIMIT` bytes of
 /// stack or more.
-pub fn tail_call_stack_violation(
+pub(crate) fn tail_call_stack_violation(
     call_stack_depth: i32,
     runtime: &EbpfRuntimeConfig,
 ) -> Option<String> {
@@ -356,7 +357,7 @@ impl crate::fwd_analyzer::Program for Program {
 
 impl Program {
     /// Returns a reference to the control-flow graph.
-    pub fn cfg(&self) -> &Cfg {
+    pub(crate) fn cfg(&self) -> &Cfg {
         &self.cfg
     }
 
@@ -382,7 +383,7 @@ impl Program {
     /// Returns a mutable reference to the instruction at the given label.
     ///
     /// Panics if the label is not found in the CFG.
-    pub fn instruction_at_mut(&mut self, label: &Label) -> &mut Instruction {
+    pub(crate) fn instruction_at_mut(&mut self, label: &Label) -> &mut Instruction {
         self.instructions
             .get_mut(label)
             .unwrap_or_else(|| panic!("Label {label} not found in the CFG"))
@@ -398,12 +399,12 @@ impl Program {
     }
 
     /// Top-level instruction labels usable as callback entries via PTR_TO_FUNC.
-    pub fn callback_target_labels(&self) -> &BTreeSet<i32> {
+    pub(crate) fn callback_target_labels(&self) -> &BTreeSet<i32> {
         &self.callback_target_labels
     }
 
     /// Subset of `callback_target_labels` whose body can reach a top-level Exit.
-    pub fn callback_targets_with_exit(&self) -> &BTreeSet<i32> {
+    pub(crate) fn callback_targets_with_exit(&self) -> &BTreeSet<i32> {
         &self.callback_targets_with_exit
     }
 
@@ -1026,7 +1027,7 @@ impl CfgBuilder {
 // ---------------------------------------------------------------------------
 
 /// Get the inverse of a comparison operator.
-pub fn reverse_op(op: ConditionOp) -> ConditionOp {
+pub(crate) fn reverse_op(op: ConditionOp) -> ConditionOp {
     match op {
         ConditionOp::EQ => ConditionOp::NE,
         ConditionOp::NE => ConditionOp::EQ,
@@ -1049,7 +1050,7 @@ pub fn reverse_op(op: ConditionOp) -> ConditionOp {
 }
 
 /// Get the inverse of a full condition (flips the operator, keeps operands).
-pub fn reverse_condition(cond: &Condition) -> Condition {
+pub(crate) fn reverse_condition(cond: &Condition) -> Condition {
     Condition {
         op: reverse_op(cond.op),
         left: cond.left,
@@ -1060,7 +1061,7 @@ pub fn reverse_condition(cond: &Condition) -> Condition {
 
 /// Returns true if the instruction falls through to the next instruction
 /// (i.e., it is not a terminator like `Exit` or an unconditional `Jmp`).
-pub fn has_fall(ins: &Instruction) -> bool {
+pub(crate) fn has_fall(ins: &Instruction) -> bool {
     match ins {
         Instruction::Exit(_) => false,
         Instruction::Jmp(jmp) => {

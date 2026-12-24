@@ -4,6 +4,7 @@
 mod common;
 
 use prevail::cfg::label::Label;
+use prevail::result::InvariantPoint;
 use prevail::spec::config::EbpfVerifierOptions;
 
 #[test]
@@ -16,8 +17,8 @@ fn parity_drift_bpf_lb_dlb_l4_from_netdev_edge_380_381() {
     assert!(analysis.passed());
     let target = Label::new_with_to(380, 381);
     let rendered = analysis
-        .result
-        .invariant_at(&target, &analysis.registry)
+        .invariant_at(&target, InvariantPoint::Post)
+        .expect("the edge exists")
         .to_string();
 
     // Upstream C++ at this exact edge has:

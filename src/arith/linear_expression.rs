@@ -11,7 +11,7 @@ use super::variable::Variable;
 
 /// A linear expression: sum of (coefficient × variable) terms plus a constant.
 #[derive(Clone, Debug)]
-pub struct LinearExpression {
+pub(crate) struct LinearExpression {
     constant_term: Number,
     variable_terms: BTreeMap<Variable, Number>,
 }

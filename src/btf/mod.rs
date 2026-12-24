@@ -312,18 +312,21 @@ pub struct BtfStructMember {
 }
 
 #[derive(Clone, Debug)]
+#[expect(dead_code)] // States the whole type, of which the loader reads a part.
 pub struct BtfEnumMember {
     pub name: String,
     pub value: u32,
 }
 
 #[derive(Clone, Debug)]
+#[expect(dead_code)] // States the whole type, of which the loader reads a part.
 pub struct BtfEnum64Member {
     pub name: String,
     pub value: u64,
 }
 
 #[derive(Clone, Debug)]
+#[expect(dead_code)] // States the whole type, of which the loader reads a part.
 pub struct BtfFunctionParameter {
     pub name: String,
     pub type_id: BtfTypeId,
@@ -338,6 +341,7 @@ pub struct BtfDataMember {
 
 /// Discriminated union of all 20 BTF type kinds.
 #[derive(Clone, Debug)]
+#[expect(dead_code)] // States the whole type, of which the loader reads a part.
 pub enum BtfKind {
     Void,
     Int {

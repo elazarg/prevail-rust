@@ -640,10 +640,6 @@ impl std::fmt::Display for EbpfDomain {
     }
 }
 
-pub use super::ebpf_checker::ebpf_domain_check;
-
-pub use super::ebpf_transformer::ebpf_domain_transform;
-
 #[cfg(test)]
 mod tests {
     use super::*;

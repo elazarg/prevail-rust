@@ -16,7 +16,7 @@ use prevail::spec::config::{EbpfRuntimeConfig, EbpfVerifierOptions};
 /// Verify an assembly program under the given options.
 /// Returns `Ok(())` on accept, `Err(message)` on reject.
 fn verify(asm: &str, options: &EbpfVerifierOptions) -> Result<(), String> {
-    match analyze_asm_with(asm, *options).result.find_first_error() {
+    match analyze_asm_with(asm, *options).first_error() {
         None => Ok(()),
         Some(error) => Err(error.to_string()),
     }

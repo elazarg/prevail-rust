@@ -273,7 +273,7 @@ fn run_conformance_test_case(data_file: &Path) -> ConformanceTestResult {
 
     ConformanceTestResult {
         success: analysis.passed(),
-        r0_value: analysis.result.exit_value,
+        r0_value: *analysis.exit_value(),
     }
 }
 

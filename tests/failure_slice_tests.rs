@@ -110,16 +110,8 @@ fn print_failure_slices_structured_output() {
     let slices = slices(&mut analysis);
 
     let mut output = Vec::new();
-    prevail::printing::print_failure_slices(
-        &mut output,
-        &analysis.program,
-        analysis.info(),
-        &UNSIMPLIFIED,
-        &analysis.result,
-        &analysis.registry,
-        &slices,
-    )
-    .unwrap();
+    prevail::printing::print_failure_slices(&mut output, &analysis, &UNSIMPLIFIED, &slices)
+        .unwrap();
 
     let output_str = String::from_utf8(output).unwrap();
 
@@ -156,7 +148,7 @@ fn assume_guard_registers_in_slice() {
     let mut found_assume_in_slice = false;
     for (label, relevance) in &slice.relevance {
         if matches!(
-            analysis.program.instruction_at(label),
+            analysis.program().instruction_at(label),
             Instruction::Assume(_)
         ) {
             found_assume_in_slice = true;
@@ -204,16 +196,8 @@ fn print_failure_slices_renders_section_per_failure() {
     assert_eq!(slices.len(), 2);
 
     let mut output = Vec::new();
-    prevail::printing::print_failure_slices(
-        &mut output,
-        &analysis.program,
-        analysis.info(),
-        &UNSIMPLIFIED,
-        &analysis.result,
-        &analysis.registry,
-        &slices,
-    )
-    .unwrap();
+    prevail::printing::print_failure_slices(&mut output, &analysis, &UNSIMPLIFIED, &slices)
+        .unwrap();
     let output_str = String::from_utf8(output).unwrap();
 
     assert!(output_str.contains("Failure Slice 1 of 2"));

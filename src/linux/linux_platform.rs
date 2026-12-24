@@ -144,7 +144,7 @@ pub mod conformance_groups {
 /// Mirrors C++ `BpfLoadMapDef`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct BpfLoadMapDef {
+pub(crate) struct BpfLoadMapDef {
     pub map_type: u32,
     pub key_size: u32,
     pub value_size: u32,
@@ -265,7 +265,7 @@ pub const UNKNOWN_PROGRAM_TYPE_NAME: &str = "unknown";
 /// have. It may store to the context what some program type with that context may (see
 /// `SK_BUFF_UNKNOWN_CTX_LAYOUT`), and may call the helpers that `is_helper_usable` lets a program of
 /// unknown type call.
-pub fn linux_unknown_program_type() -> EbpfProgramType {
+pub(crate) fn linux_unknown_program_type() -> EbpfProgramType {
     ptype(
         UNKNOWN_PROGRAM_TYPE_NAME,
         SOCKET_FILTER_DESCR,

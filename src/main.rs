@@ -512,26 +512,20 @@ fn main() -> ExitCode {
                 let slices = analysis.failure_slices(prevail::result::SliceParams::default());
                 let _ = prevail::printing::print_failure_slices(
                     &mut std::io::stdout(),
-                    &analysis.program,
-                    info,
+                    &analysis,
                     &opts.verbosity_opts,
-                    &analysis.result,
-                    &analysis.registry,
                     &slices,
                 );
             } else {
                 let _ = prevail::printing::print_invariants(
                     &mut std::io::stdout(),
-                    &analysis.program,
-                    info,
+                    &analysis,
                     &opts.verbosity_opts,
-                    &analysis.result,
-                    &analysis.registry,
                 );
             }
         }
         if opts.verbosity_opts.print_failures
-            && let Some(ref error) = analysis.result.find_first_error()
+            && let Some(ref error) = analysis.first_error()
         {
             let _ = prevail::printing::print_error(
                 &mut std::io::stdout(),
@@ -548,11 +542,8 @@ fn main() -> ExitCode {
             let slices = analysis.failure_slices(slice_params);
             let _ = prevail::printing::print_failure_slices(
                 &mut std::io::stdout(),
-                &analysis.program,
-                info,
+                &analysis,
                 &opts.verbosity_opts,
-                &analysis.result,
-                &analysis.registry,
                 &slices,
             );
         } else if cli.failure_slice && analysis.passed() {
@@ -569,7 +560,7 @@ fn main() -> ExitCode {
             if check_for_termination {
                 print!(
                     " (terminates within {} loop iterations)",
-                    analysis.result.max_loop_count
+                    analysis.max_loop_count()
                 );
             }
             println!();
@@ -580,7 +571,7 @@ fn main() -> ExitCode {
                 && !opts.verbosity_opts.print_failures
                 && !cli.failure_slice
             {
-                if let Some(ref error) = analysis.result.find_first_error() {
+                if let Some(ref error) = analysis.first_error() {
                     let _ = prevail::printing::print_error(
                         &mut std::io::stdout(),
                         error,

@@ -13,7 +13,7 @@ use common::analyze_asm;
 #[test]
 fn entry_frame_is_not_counted() {
     let analysis = analyze_asm("mov %r0, 0\nexit\n");
-    assert_eq!(analysis.result.max_call_depth, 0);
+    assert_eq!(analysis.max_call_depth(), 0);
 }
 
 #[test]
@@ -30,7 +30,7 @@ mov %r0, 0
 exit
 ",
     );
-    assert_eq!(analysis.result.max_call_depth, 2);
+    assert_eq!(analysis.max_call_depth(), 2);
 }
 
 #[test]
@@ -48,7 +48,7 @@ mov %r0, 0
 exit
 ",
     );
-    assert_eq!(analysis.result.max_call_depth, 0);
+    assert_eq!(analysis.max_call_depth(), 0);
 }
 
 #[test]
@@ -67,5 +67,5 @@ exit
     );
     // The store is one byte below the innermost 512-byte frame.
     assert!(!analysis.passed());
-    assert_eq!(analysis.result.max_call_depth, 2);
+    assert_eq!(analysis.max_call_depth(), 2);
 }

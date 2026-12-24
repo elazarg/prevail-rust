@@ -51,7 +51,7 @@ pub trait EbpfPlatform {
     /// Return the helper function prototype for helper number `n`.
     ///
     /// Panics if `n` is out of range; callers that may encounter invalid ids
-    /// should use [`try_get_helper_prototype`] instead.
+    /// should use [`Self::try_get_helper_prototype`] instead.
     fn get_helper_prototype(&self, n: i32) -> &HelperPrototype;
 
     /// Return the helper function prototype for helper number `n`, or `None`

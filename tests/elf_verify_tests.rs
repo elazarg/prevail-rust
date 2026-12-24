@@ -163,7 +163,7 @@ fn run(case: &Case) -> Result<(), Failed> {
 
     let rejection = match verify(&program.prog, &program.info, &LINUX, &options) {
         Ok(analysis) if analysis.passed() => None,
-        Ok(analysis) => Some(analysis.result.find_first_error().map_or_else(
+        Ok(analysis) => Some(analysis.first_error().map_or_else(
             || "no error reported".to_string(),
             |error| error.to_string(),
         )),

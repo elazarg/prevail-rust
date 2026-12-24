@@ -3,11 +3,11 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use prevail::btf::parse::parse_types;
+use prevail::fuzzing::parse_btf;
 
 fuzz_target!(|data: &[u8]| {
     if data.len() > 512_000 {
         return;
     }
-    let _ = parse_types(data);
+    parse_btf(data);
 });

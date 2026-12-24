@@ -84,7 +84,7 @@ pub enum AtomicOp {
 use std::rc::Rc;
 
 use crate::cfg::label::Label;
-use crate::crab::type_encoding::{TypeEncoding, TypeGroup};
+pub use crate::crab::type_encoding::{TypeEncoding, TypeGroup};
 use crate::spec::vm_isa::AccessSize;
 
 /// Immediate argument.

@@ -108,14 +108,14 @@ impl Interval {
     }
 
     /// Returns (lb, ub) as Number values. Panics if either bound is infinite.
-    pub fn pair_number(&self) -> (Number, Number) {
+    pub(crate) fn pair_number(&self) -> (Number, Number) {
         (
             *self.lb.number().expect("lb is infinite"),
             *self.ub.number().expect("ub is infinite"),
         )
     }
 
-    pub fn finite_size(&self) -> Option<Number> {
+    pub(crate) fn finite_size(&self) -> Option<Number> {
         let diff = self.ub - self.lb;
         diff.number().copied()
     }
@@ -148,7 +148,7 @@ impl Interval {
         self.lb <= b && b <= self.ub
     }
 
-    pub fn size(&self) -> Bound {
+    pub(crate) fn size(&self) -> Bound {
         if self.is_bottom() {
             return Bound::Finite(Number::from(0i64));
         }
@@ -193,28 +193,28 @@ impl Interval {
     // Arithmetic operations
     // ========================================================================
 
-    pub fn add(&self, x: &Interval) -> Interval {
+    pub(crate) fn add(&self, x: &Interval) -> Interval {
         if self.is_bottom() || x.is_bottom() {
             return Interval::bottom();
         }
         Interval::new(self.lb + x.lb, self.ub + x.ub)
     }
 
-    pub fn negate(&self) -> Interval {
+    pub(crate) fn negate(&self) -> Interval {
         if self.is_bottom() {
             return Interval::bottom();
         }
         Interval::new(-&self.ub, -&self.lb)
     }
 
-    pub fn sub(&self, x: &Interval) -> Interval {
+    pub(crate) fn sub(&self, x: &Interval) -> Interval {
         if self.is_bottom() || x.is_bottom() {
             return Interval::bottom();
         }
         Interval::new(self.lb - x.ub, self.ub - x.lb)
     }
 
-    pub fn mul(&self, x: &Interval) -> Interval {
+    pub(crate) fn mul(&self, x: &Interval) -> Interval {
         if self.is_bottom() || x.is_bottom() {
             return Interval::bottom();
         }
@@ -230,7 +230,7 @@ impl Interval {
     }
 
     /// Signed division (general, used by linear solver).
-    pub fn div(&self, x: &Interval) -> Interval {
+    pub(crate) fn div(&self, x: &Interval) -> Interval {
         if self.is_bottom() || x.is_bottom() {
             return Interval::bottom();
         }
@@ -254,7 +254,7 @@ impl Interval {
     }
 
     /// Signed division for eBPF sdiv instruction.
-    pub fn sdiv(&self, x: &Interval) -> Interval {
+    pub(crate) fn sdiv(&self, x: &Interval) -> Interval {
         if self.is_bottom() || x.is_bottom() {
             return Interval::bottom();
         }
@@ -313,7 +313,7 @@ impl Interval {
     }
 
     /// Unsigned division.
-    pub fn udiv(&self, x: &Interval) -> Interval {
+    pub(crate) fn udiv(&self, x: &Interval) -> Interval {
         if self.is_bottom() || x.is_bottom() {
             return Interval::bottom();
         }
@@ -356,7 +356,7 @@ impl Interval {
     }
 
     /// Signed remainder.
-    pub fn srem(&self, x: &Interval) -> Interval {
+    pub(crate) fn srem(&self, x: &Interval) -> Interval {
         if self.is_bottom() || x.is_bottom() {
             return Interval::bottom();
         }
@@ -405,7 +405,7 @@ impl Interval {
     }
 
     /// Unsigned remainder.
-    pub fn urem(&self, x: &Interval) -> Interval {
+    pub(crate) fn urem(&self, x: &Interval) -> Interval {
         if self.is_bottom() || x.is_bottom() {
             return Interval::bottom();
         }
@@ -457,19 +457,19 @@ impl Interval {
     // Bitwise operations
     // ========================================================================
 
-    pub fn mask_value(&mut self, width: i32) {
+    pub(crate) fn mask_value(&mut self, width: i32) {
         if width > 0 && width < 64 {
             *self = self.bitwise_and(&Interval::from_u64((1u64 << width) - 1));
         }
     }
 
-    pub fn mask_shift_count(&mut self, width: i32) {
+    pub(crate) fn mask_shift_count(&mut self, width: i32) {
         if width > 0 {
             *self = self.bitwise_and(&Interval::from_i64((width - 1) as i64));
         }
     }
 
-    pub fn bitwise_and(&self, x: &Interval) -> Interval {
+    pub(crate) fn bitwise_and(&self, x: &Interval) -> Interval {
         if self.is_bottom() || x.is_bottom() {
             return Interval::bottom();
         }
@@ -528,7 +528,7 @@ impl Interval {
         Interval::top()
     }
 
-    pub fn bitwise_or(&self, x: &Interval) -> Interval {
+    pub(crate) fn bitwise_or(&self, x: &Interval) -> Interval {
         if self.is_bottom() || x.is_bottom() {
             return Interval::bottom();
         }
@@ -550,7 +550,7 @@ impl Interval {
         Interval::top()
     }
 
-    pub fn bitwise_xor(&self, x: &Interval) -> Interval {
+    pub(crate) fn bitwise_xor(&self, x: &Interval) -> Interval {
         if self.is_bottom() || x.is_bottom() {
             return Interval::bottom();
         }
@@ -562,7 +562,7 @@ impl Interval {
         self.bitwise_or(x)
     }
 
-    pub fn shl(&self, x: &Interval) -> Interval {
+    pub(crate) fn shl(&self, x: &Interval) -> Interval {
         if self.is_bottom() || x.is_bottom() {
             return Interval::bottom();
         }
@@ -587,7 +587,7 @@ impl Interval {
     // Sign/zero extension
     // ========================================================================
 
-    pub fn sign_extend(&self, width: i32) -> Interval {
+    pub(crate) fn sign_extend(&self, width: i32) -> Interval {
         if width <= 0 {
             panic!("Invalid width {width}");
         }
@@ -604,7 +604,7 @@ impl Interval {
         full_range
     }
 
-    pub fn zero_extend(&self, width: i32) -> Interval {
+    pub(crate) fn zero_extend(&self, width: i32) -> Interval {
         if width <= 0 {
             panic!("Invalid width {width}");
         }
@@ -621,11 +621,11 @@ impl Interval {
         full_range
     }
 
-    pub fn truncate_to_signed(&self, width: i32) -> Interval {
+    pub(crate) fn truncate_to_signed(&self, width: i32) -> Interval {
         self.sign_extend(width)
     }
 
-    pub fn truncate_to_unsigned(&self, width: i32) -> Interval {
+    pub(crate) fn truncate_to_unsigned(&self, width: i32) -> Interval {
         self.zero_extend(width)
     }
 
@@ -634,7 +634,7 @@ impl Interval {
     // ========================================================================
 
     /// [INT_MIN(width), INT_MAX(width)]
-    pub fn signed_int(width: i32) -> Interval {
+    pub(crate) fn signed_int(width: i32) -> Interval {
         Interval::new(
             Bound::Finite(Number::min_int(width)),
             Bound::Finite(Number::max_int(width)),
@@ -642,7 +642,7 @@ impl Interval {
     }
 
     /// [0, UINT_MAX(width)]
-    pub fn unsigned_int(width: i32) -> Interval {
+    pub(crate) fn unsigned_int(width: i32) -> Interval {
         Interval::new(
             Bound::Finite(Number::from(0i64)),
             Bound::Finite(Number::max_uint(width)),
@@ -650,7 +650,7 @@ impl Interval {
     }
 
     /// [0, INT_MAX(width)]
-    pub fn nonnegative(width: i32) -> Interval {
+    pub(crate) fn nonnegative(width: i32) -> Interval {
         Interval::new(
             Bound::Finite(Number::from(0i64)),
             Bound::Finite(Number::max_int(width)),
@@ -658,7 +658,7 @@ impl Interval {
     }
 
     /// [INT_MIN(width), -1]
-    pub fn negative(width: i32) -> Interval {
+    pub(crate) fn negative(width: i32) -> Interval {
         Interval::new(
             Bound::Finite(Number::min_int(width)),
             Bound::Finite(Number::from(-1i64)),
@@ -666,7 +666,7 @@ impl Interval {
     }
 
     /// [INT_MAX(width)+1, UINT_MAX(width)]
-    pub fn unsigned_high(width: i32) -> Interval {
+    pub(crate) fn unsigned_high(width: i32) -> Interval {
         Interval::new(
             Bound::Finite(Number::max_int(width) + Number::from(1i64)),
             Bound::Finite(Number::max_uint(width)),
@@ -677,7 +677,7 @@ impl Interval {
     // Helper: construct from two Number values
     // ========================================================================
 
-    pub fn from_number_pair(lb: Number, ub: Number) -> Interval {
+    pub(crate) fn from_number_pair(lb: Number, ub: Number) -> Interval {
         Interval::new(Bound::Finite(lb), Bound::Finite(ub))
     }
 }

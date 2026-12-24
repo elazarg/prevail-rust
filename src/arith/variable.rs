@@ -11,7 +11,7 @@ use std::fmt;
 /// pattern: only code within this crate (chiefly [`crate::crab::var_registry::VariableRegistry`])
 /// can create variables.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct Variable {
+pub(crate) struct Variable {
     id: u64,
 }
 
