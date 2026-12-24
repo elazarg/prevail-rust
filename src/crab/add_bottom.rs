@@ -180,16 +180,34 @@ impl AddBottom {
         }
     }
 
+    /// An unsigned value is never negative. Recording one that is would make the state exclude what
+    /// the program does, and a check could pass on the strength of that.
+    fn debug_assert_unsigned(x: Variable, value: &Interval, reg: &VariableRegistry) {
+        debug_assert!(
+            !reg.is_unsigned(x)
+                || value
+                    .ub()
+                    .number()
+                    .is_none_or(|ub| *ub >= Number::from(0i64)),
+            "{} set to {value}",
+            reg.name(x)
+        );
+    }
+
     pub fn set(&mut self, x: Variable, intv: &Interval, reg: &VariableRegistry) {
         if intv.is_bottom() {
             self.dom = None;
         } else if let Some(d) = &mut self.dom {
+            Self::debug_assert_unsigned(x, intv, reg);
             d.set(x, intv, reg);
         }
     }
 
     pub fn assign_expr(&mut self, x: Variable, e: &LinearExpression, reg: &VariableRegistry) {
         if let Some(d) = &mut self.dom {
+            if e.is_constant() {
+                Self::debug_assert_unsigned(x, &Interval::from_number(*e.constant_term()), reg);
+            }
             d.assign_expr(x, e, reg);
         }
     }
@@ -202,6 +220,7 @@ impl AddBottom {
 
     pub fn assign_i64(&mut self, x: Variable, e: i64, reg: &VariableRegistry) {
         if let Some(d) = &mut self.dom {
+            Self::debug_assert_unsigned(x, &Interval::from_i64(e), reg);
             d.assign_i64(x, e, reg);
         }
     }

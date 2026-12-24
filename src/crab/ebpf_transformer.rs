@@ -1512,6 +1512,13 @@ fn transform_assume(
     }
 }
 
+/// The signed and the unsigned value of a 64-bit constant, which is what is recorded in `svalue`
+/// and in `uvalue`. Recording the signed value of a constant above `i64::MAX` in both would put its
+/// unsigned value below every other, and `r > 5` would be taken to be always false.
+fn signed_and_unsigned(bits: u64) -> (Number, Number) {
+    (Number::from(bits as i64), Number::from(bits))
+}
+
 fn transform_un(
     dom: &mut EbpfDomain,
     stmt: &Un,
@@ -1524,105 +1531,18 @@ fn transform_un(
     let dst = reg_pack(&stmt.dst, registry);
     let big_endian = ctx.runtime().big_endian;
 
-    // `swap_fn` returns a `Number` rather than an i64: the unsigned value of a 64-bit result
-    // can exceed i64::MAX, and recording it as negative would make unsigned comparisons unsound.
-    let swap_endianness = |state: &mut TypeToNumDomain,
-                           v: Variable,
-                           swap_fn: fn(i64) -> Number,
-                           dst_reg: &Reg,
-                           registry: &mut VariableRegistry| {
-        if state.types.is_in_group(dst_reg, TS_NUM, registry) {
-            let interval = state.values.eval_interval_var(v, registry);
-            if let Some(n) = interval.singleton()
-                && n.fits_cast_to(64)
-            {
-                let val = n.cast_to_signed_width(64).narrow_to_i64();
-                let swapped = Interval::from_number(swap_fn(val));
-                state.values.set(v, &swapped, registry);
-                return;
-            }
-        }
-        state.values.havoc(v);
-        state.havoc_offsets(dst_reg, registry);
-    };
-
-    match stmt.op {
-        UnOp::BE16 => {
-            if !big_endian {
-                let f = |x: i64| Number::from(u64::from((x as u16).swap_bytes()));
-                swap_endianness(&mut dom.state, dst.svalue, f, &stmt.dst, registry);
-                swap_endianness(&mut dom.state, dst.uvalue, f, &stmt.dst, registry);
-            } else {
-                let f = |x: i64| Number::from(u64::from(x as u16));
-                swap_endianness(&mut dom.state, dst.svalue, f, &stmt.dst, registry);
-                swap_endianness(&mut dom.state, dst.uvalue, f, &stmt.dst, registry);
-            }
-        }
-        UnOp::BE32 => {
-            if !big_endian {
-                let f = |x: i64| Number::from(u64::from((x as u32).swap_bytes()));
-                swap_endianness(&mut dom.state, dst.svalue, f, &stmt.dst, registry);
-                swap_endianness(&mut dom.state, dst.uvalue, f, &stmt.dst, registry);
-            } else {
-                let f = |x: i64| Number::from(u64::from(x as u32));
-                swap_endianness(&mut dom.state, dst.svalue, f, &stmt.dst, registry);
-                swap_endianness(&mut dom.state, dst.uvalue, f, &stmt.dst, registry);
-            }
-        }
-        UnOp::BE64 => {
-            if !big_endian {
-                let fs = |x: i64| Number::from(x.swap_bytes());
-                let fu = |x: i64| Number::from((x as u64).swap_bytes());
-                swap_endianness(&mut dom.state, dst.svalue, fs, &stmt.dst, registry);
-                swap_endianness(&mut dom.state, dst.uvalue, fu, &stmt.dst, registry);
-            }
-        }
-        UnOp::LE16 => {
-            if big_endian {
-                let f = |x: i64| Number::from(u64::from((x as u16).swap_bytes()));
-                swap_endianness(&mut dom.state, dst.svalue, f, &stmt.dst, registry);
-                swap_endianness(&mut dom.state, dst.uvalue, f, &stmt.dst, registry);
-            } else {
-                let f = |x: i64| Number::from(u64::from(x as u16));
-                swap_endianness(&mut dom.state, dst.svalue, f, &stmt.dst, registry);
-                swap_endianness(&mut dom.state, dst.uvalue, f, &stmt.dst, registry);
-            }
-        }
-        UnOp::LE32 => {
-            if big_endian {
-                let f = |x: i64| Number::from(u64::from((x as u32).swap_bytes()));
-                swap_endianness(&mut dom.state, dst.svalue, f, &stmt.dst, registry);
-                swap_endianness(&mut dom.state, dst.uvalue, f, &stmt.dst, registry);
-            } else {
-                let f = |x: i64| Number::from(u64::from(x as u32));
-                swap_endianness(&mut dom.state, dst.svalue, f, &stmt.dst, registry);
-                swap_endianness(&mut dom.state, dst.uvalue, f, &stmt.dst, registry);
-            }
-        }
-        UnOp::LE64 => {
-            if big_endian {
-                let fs = |x: i64| Number::from(x.swap_bytes());
-                let fu = |x: i64| Number::from((x as u64).swap_bytes());
-                swap_endianness(&mut dom.state, dst.svalue, fs, &stmt.dst, registry);
-                swap_endianness(&mut dom.state, dst.uvalue, fu, &stmt.dst, registry);
-            }
-        }
-        UnOp::SWAP16 => {
-            let f = |x: i64| Number::from(u64::from((x as u16).swap_bytes()));
-            swap_endianness(&mut dom.state, dst.svalue, f, &stmt.dst, registry);
-            swap_endianness(&mut dom.state, dst.uvalue, f, &stmt.dst, registry);
-        }
-        UnOp::SWAP32 => {
-            let f = |x: i64| Number::from(u64::from((x as u32).swap_bytes()));
-            swap_endianness(&mut dom.state, dst.svalue, f, &stmt.dst, registry);
-            swap_endianness(&mut dom.state, dst.uvalue, f, &stmt.dst, registry);
-        }
-        UnOp::SWAP64 => {
-            let fs = |x: i64| Number::from(x.swap_bytes());
-            let fu = |x: i64| Number::from((x as u64).swap_bytes());
-            swap_endianness(&mut dom.state, dst.svalue, fs, &stmt.dst, registry);
-            swap_endianness(&mut dom.state, dst.uvalue, fu, &stmt.dst, registry);
-        }
+    // Whether the bytes end up in the opposite order. A conversion to the byte order that the
+    // machine already has only truncates to the width.
+    let (width, reverses) = match stmt.op {
+        UnOp::BE16 => (16, !big_endian),
+        UnOp::BE32 => (32, !big_endian),
+        UnOp::BE64 => (64, !big_endian),
+        UnOp::LE16 => (16, big_endian),
+        UnOp::LE32 => (32, big_endian),
+        UnOp::LE64 => (64, big_endian),
+        UnOp::SWAP16 => (16, true),
+        UnOp::SWAP32 => (32, true),
+        UnOp::SWAP64 => (64, true),
         UnOp::NEG => {
             dom.state.values.inner_mut().neg(
                 dst.svalue,
@@ -1630,6 +1550,32 @@ fn transform_un(
                 if stmt.is64 { 64 } else { 32 },
                 registry,
             );
+            dom.state.havoc_offsets(&stmt.dst, registry);
+            return;
+        }
+    };
+    if width == 64 && !reverses {
+        return;
+    }
+    let convert = |bits: u64| match (width, reverses) {
+        (16, true) => u64::from((bits as u16).swap_bytes()),
+        (16, false) => u64::from(bits as u16),
+        (32, true) => u64::from((bits as u32).swap_bytes()),
+        (32, false) => u64::from(bits as u32),
+        _ => bits.swap_bytes(),
+    };
+    for v in [dst.svalue, dst.uvalue] {
+        if dom.state.types.is_in_group(&stmt.dst, TS_NUM, registry)
+            && let Some(n) = dom.state.values.eval_interval_var(v, registry).singleton()
+            && n.fits_cast_to(64)
+        {
+            let (svalue, uvalue) =
+                signed_and_unsigned(convert(n.cast_to_unsigned_width(64).narrow_to_u64()));
+            let converted = if v == dst.uvalue { uvalue } else { svalue };
+            let converted = Interval::from_number(converted);
+            dom.state.values.set(v, &converted, registry);
+        } else {
+            dom.state.values.havoc(v);
             dom.state.havoc_offsets(&stmt.dst, registry);
         }
     }
@@ -1741,10 +1687,8 @@ fn transform_mem(
             }
         }
         Value::Imm(imm) => {
-            let v = imm.v;
-            let svalue: LinearExpression = (v as i64).into();
-            let uvalue: LinearExpression = Number::from(v).into();
-            do_mem_store(dom, b, &svalue, &uvalue, &None, ctx, registry);
+            let (svalue, uvalue) = signed_and_unsigned(imm.v);
+            do_mem_store(dom, b, &svalue.into(), &uvalue.into(), &None, ctx, registry);
         }
     }
     Ok(())
@@ -2270,14 +2214,15 @@ fn transform_bin(
             }
             match bin.op {
                 BinOp::MOV => {
-                    dom.state.values.assign_i64(dst.svalue, imm, registry);
-                    dom.state.values.assign_i64(dst.uvalue, imm, registry);
-                    dom.state.values.inner_mut().overflow_bounds(
-                        dst.uvalue,
-                        if bin.is64 { 64 } else { 32 },
-                        false,
-                        registry,
-                    );
+                    let bits = if bin.is64 {
+                        imm as u64
+                    } else {
+                        u64::from(imm as u32)
+                    };
+                    let (svalue, uvalue) = signed_and_unsigned(bits);
+                    let values = &mut dom.state.values;
+                    values.set(dst.svalue, &Interval::from_number(svalue), registry);
+                    values.set(dst.uvalue, &Interval::from_number(uvalue), registry);
                     dom.state.assign_type_encoding(&bin.dst, T_NUM, registry);
                     dom.state.havoc_offsets(&bin.dst, registry);
                 }
