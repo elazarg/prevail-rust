@@ -382,10 +382,17 @@ fn assert_conformance_top(filename: &str) {
 
 fn assert_conformance_range(filename: &str) {
     let path = data_file_path(filename);
+    let expected = parse_data_file(&path).result_value.cast_signed();
     let result = run_conformance_test_case(&path);
     assert!(
         result.success,
         "Expected verification to pass for {filename}, but it failed"
+    );
+    // The range must contain the value that running the program returns.
+    assert!(
+        Interval::from_i64(expected).is_included_in(&result.r0_value),
+        "Unsound r0 for {filename}: {:?} does not contain {expected}",
+        result.r0_value
     );
     // r0 should not be a singleton — it's an imprecise range (safe over-approximation).
     assert!(
@@ -706,12 +713,10 @@ conformance_pass!(rfc9669_arsh32, "rfc9669_arsh32.data");
 conformance_pass!(rfc9669_arsh64, "rfc9669_arsh64.data");
 conformance_pass!(rfc9669_be16, "rfc9669_be16.data");
 conformance_pass!(rfc9669_be32, "rfc9669_be32.data");
-// Domain imprecision: 64-bit byte swap produces high-bit-set value, comparison loses precision.
-conformance_range!(rfc9669_be64, "rfc9669_be64.data");
+conformance_pass!(rfc9669_be64, "rfc9669_be64.data");
 conformance_pass!(rfc9669_bswap16, "rfc9669_bswap16.data");
 conformance_pass!(rfc9669_bswap32, "rfc9669_bswap32.data");
-// Domain imprecision: 64-bit byte swap produces high-bit-set value, comparison loses precision.
-conformance_range!(rfc9669_bswap64, "rfc9669_bswap64.data");
+conformance_pass!(rfc9669_bswap64, "rfc9669_bswap64.data");
 conformance_pass!(rfc9669_call_local, "rfc9669_call_local.data");
 conformance_pass!(rfc9669_div32, "rfc9669_div32.data");
 conformance_pass!(rfc9669_div64, "rfc9669_div64.data");
@@ -783,8 +788,7 @@ conformance_pass!(rfc9669_sub32, "rfc9669_sub32.data");
 conformance_pass!(rfc9669_sub64, "rfc9669_sub64.data");
 conformance_pass!(rfc9669_swap16, "rfc9669_swap16.data");
 conformance_pass!(rfc9669_swap32, "rfc9669_swap32.data");
-// Domain imprecision: 64-bit byte swap produces high-bit-set value, comparison loses precision.
-conformance_range!(rfc9669_swap64, "rfc9669_swap64.data");
+conformance_pass!(rfc9669_swap64, "rfc9669_swap64.data");
 conformance_pass!(rfc9669_xor32, "rfc9669_xor32.data");
 conformance_pass!(rfc9669_xor64, "rfc9669_xor64.data");
 

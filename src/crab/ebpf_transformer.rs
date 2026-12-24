@@ -1251,20 +1251,21 @@ fn transform_un(
     let dst = reg_pack(&stmt.dst, registry);
     let big_endian = ctx.runtime().big_endian;
 
-    // Closure-like helper for swap_endianness.
-    // We inline it since closures can't easily capture `dom` mutably and also read from it.
+    // `swap_fn` returns a `Number` rather than an i64: the unsigned value of a 64-bit result
+    // can exceed i64::MAX, and recording it as negative would make unsigned comparisons unsound.
     let swap_endianness = |state: &mut TypeToNumDomain,
                            v: Variable,
-                           swap_fn: fn(i64) -> i64,
+                           swap_fn: fn(i64) -> Number,
                            dst_reg: &Reg,
                            registry: &mut VariableRegistry| {
         if state.types.is_in_group(dst_reg, TS_NUM, registry) {
             let interval = state.values.eval_interval_var(v, registry);
             if let Some(n) = interval.singleton()
-                && let Some(val) = n.to_i64()
+                && n.fits_cast_to(64)
             {
-                let swapped = swap_fn(val);
-                state.values.set(v, &Interval::from_i64(swapped), registry);
+                let val = n.cast_to_signed_width(64).narrow_to_i64();
+                let swapped = Interval::from_number(swap_fn(val));
+                state.values.set(v, &swapped, registry);
                 return;
             }
         }
@@ -1275,77 +1276,77 @@ fn transform_un(
     match stmt.op {
         UnOp::BE16 => {
             if !big_endian {
-                let f = |x: i64| -> i64 { (x as u16).swap_bytes() as i64 };
+                let f = |x: i64| Number::from(u64::from((x as u16).swap_bytes()));
                 swap_endianness(&mut dom.state, dst.svalue, f, &stmt.dst, registry);
                 swap_endianness(&mut dom.state, dst.uvalue, f, &stmt.dst, registry);
             } else {
-                let f = |x: i64| -> i64 { x as u16 as i64 };
+                let f = |x: i64| Number::from(u64::from(x as u16));
                 swap_endianness(&mut dom.state, dst.svalue, f, &stmt.dst, registry);
                 swap_endianness(&mut dom.state, dst.uvalue, f, &stmt.dst, registry);
             }
         }
         UnOp::BE32 => {
             if !big_endian {
-                let f = |x: i64| -> i64 { (x as u32).swap_bytes() as i64 };
+                let f = |x: i64| Number::from(u64::from((x as u32).swap_bytes()));
                 swap_endianness(&mut dom.state, dst.svalue, f, &stmt.dst, registry);
                 swap_endianness(&mut dom.state, dst.uvalue, f, &stmt.dst, registry);
             } else {
-                let f = |x: i64| -> i64 { x as u32 as i64 };
+                let f = |x: i64| Number::from(u64::from(x as u32));
                 swap_endianness(&mut dom.state, dst.svalue, f, &stmt.dst, registry);
                 swap_endianness(&mut dom.state, dst.uvalue, f, &stmt.dst, registry);
             }
         }
         UnOp::BE64 => {
             if !big_endian {
-                let fs = |x: i64| -> i64 { x.swap_bytes() };
-                let fu = |x: i64| -> i64 { (x as u64).swap_bytes() as i64 };
+                let fs = |x: i64| Number::from(x.swap_bytes());
+                let fu = |x: i64| Number::from((x as u64).swap_bytes());
                 swap_endianness(&mut dom.state, dst.svalue, fs, &stmt.dst, registry);
                 swap_endianness(&mut dom.state, dst.uvalue, fu, &stmt.dst, registry);
             }
         }
         UnOp::LE16 => {
             if big_endian {
-                let f = |x: i64| -> i64 { (x as u16).swap_bytes() as i64 };
+                let f = |x: i64| Number::from(u64::from((x as u16).swap_bytes()));
                 swap_endianness(&mut dom.state, dst.svalue, f, &stmt.dst, registry);
                 swap_endianness(&mut dom.state, dst.uvalue, f, &stmt.dst, registry);
             } else {
-                let f = |x: i64| -> i64 { x as u16 as i64 };
+                let f = |x: i64| Number::from(u64::from(x as u16));
                 swap_endianness(&mut dom.state, dst.svalue, f, &stmt.dst, registry);
                 swap_endianness(&mut dom.state, dst.uvalue, f, &stmt.dst, registry);
             }
         }
         UnOp::LE32 => {
             if big_endian {
-                let f = |x: i64| -> i64 { (x as u32).swap_bytes() as i64 };
+                let f = |x: i64| Number::from(u64::from((x as u32).swap_bytes()));
                 swap_endianness(&mut dom.state, dst.svalue, f, &stmt.dst, registry);
                 swap_endianness(&mut dom.state, dst.uvalue, f, &stmt.dst, registry);
             } else {
-                let f = |x: i64| -> i64 { x as u32 as i64 };
+                let f = |x: i64| Number::from(u64::from(x as u32));
                 swap_endianness(&mut dom.state, dst.svalue, f, &stmt.dst, registry);
                 swap_endianness(&mut dom.state, dst.uvalue, f, &stmt.dst, registry);
             }
         }
         UnOp::LE64 => {
             if big_endian {
-                let fs = |x: i64| -> i64 { x.swap_bytes() };
-                let fu = |x: i64| -> i64 { (x as u64).swap_bytes() as i64 };
+                let fs = |x: i64| Number::from(x.swap_bytes());
+                let fu = |x: i64| Number::from((x as u64).swap_bytes());
                 swap_endianness(&mut dom.state, dst.svalue, fs, &stmt.dst, registry);
                 swap_endianness(&mut dom.state, dst.uvalue, fu, &stmt.dst, registry);
             }
         }
         UnOp::SWAP16 => {
-            let f = |x: i64| -> i64 { (x as u16).swap_bytes() as i64 };
+            let f = |x: i64| Number::from(u64::from((x as u16).swap_bytes()));
             swap_endianness(&mut dom.state, dst.svalue, f, &stmt.dst, registry);
             swap_endianness(&mut dom.state, dst.uvalue, f, &stmt.dst, registry);
         }
         UnOp::SWAP32 => {
-            let f = |x: i64| -> i64 { (x as u32).swap_bytes() as i64 };
+            let f = |x: i64| Number::from(u64::from((x as u32).swap_bytes()));
             swap_endianness(&mut dom.state, dst.svalue, f, &stmt.dst, registry);
             swap_endianness(&mut dom.state, dst.uvalue, f, &stmt.dst, registry);
         }
         UnOp::SWAP64 => {
-            let fs = |x: i64| -> i64 { x.swap_bytes() };
-            let fu = |x: i64| -> i64 { (x as u64).swap_bytes() as i64 };
+            let fs = |x: i64| Number::from(x.swap_bytes());
+            let fu = |x: i64| Number::from((x as u64).swap_bytes());
             swap_endianness(&mut dom.state, dst.svalue, fs, &stmt.dst, registry);
             swap_endianness(&mut dom.state, dst.uvalue, fu, &stmt.dst, registry);
         }
@@ -1463,7 +1464,7 @@ fn transform_mem(
         Value::Imm(imm) => {
             let v = imm.v;
             let svalue: LinearExpression = (v as i64).into();
-            let uvalue: LinearExpression = (v as i64).into();
+            let uvalue: LinearExpression = Number::from(v).into();
             do_mem_store(dom, b, &svalue, &uvalue, &None, ctx, registry);
         }
     }
