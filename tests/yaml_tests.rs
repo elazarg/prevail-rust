@@ -17,6 +17,7 @@
 mod path_config;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::Deserialize;
 
@@ -29,15 +30,16 @@ use prevail::fwd_analyzer;
 use prevail::ir::parse::parse_instruction_with_platform;
 use prevail::ir::program::Program;
 use prevail::ir::syntax::{Instruction, InstructionSeq};
-use prevail::linux::linux_platform::LinuxPlatform;
+use prevail::linux::linux_platform::{LinuxPlatform, UNKNOWN_PROGRAM_TYPE_NAME};
 use prevail::linux::spec_prototypes::HelperPrototype;
 use prevail::platform::EbpfPlatform;
 use prevail::result::{InvariantPoint, ObservationCheckMode};
 use prevail::spec::config::EbpfVerifierOptions;
 use prevail::spec::ebpf_base::EbpfCtxDescriptor;
 use prevail::spec::type_descriptors::{
-    EbpfMapDescriptor, EbpfMapType, EbpfProgramType, ProgramInfo,
+    EbpfMapAccess, EbpfMapDescriptor, EbpfMapType, EbpfProgramType, ProgramInfo,
 };
+use prevail::spec::vm_isa::R10_STACK_POINTER;
 
 // ============================================================================
 // Test platform
@@ -49,10 +51,26 @@ struct TestPlatform {
     test_map: EbpfMapDescriptor,
 }
 
+/// The context that every test case declares.
+static TEST_CTX: EbpfCtxDescriptor = EbpfCtxDescriptor {
+    size: 64,
+    data: 0,
+    end: 4,
+    meta: -1,
+};
+
 impl TestPlatform {
     fn new() -> Self {
+        // A test case declares its own context and names no Linux program type. To the Linux helper
+        // tables it is a program of unknown type, which may call what some program type may.
+        let mut linux = LinuxPlatform::new();
+        linux.set_program_type(&EbpfProgramType {
+            name: UNKNOWN_PROGRAM_TYPE_NAME.to_string(),
+            ctx_descriptor: Some(&TEST_CTX),
+            ..Default::default()
+        });
         TestPlatform {
-            linux: LinuxPlatform::new(),
+            linux,
             test_map: EbpfMapDescriptor {
                 key_size: 4, // sizeof(uint32_t)
                 value_size: 4,
@@ -94,8 +112,9 @@ impl EbpfPlatform for TestPlatform {
         _record_size: usize,
         _count: usize,
         _options: &EbpfVerifierOptions,
-    ) {
+    ) -> Result<(), UnmarshalError> {
         // no-op for tests
+        Ok(())
     }
     fn resolve_inner_map_references(
         &self,
@@ -118,11 +137,24 @@ impl EbpfPlatform for TestPlatform {
     fn supported_conformance_groups(&self) -> u32 {
         self.linux.supported_conformance_groups() | 0x40 | 0x80
     }
+    /// The context that a test case declares is memory.
+    fn runs_ctx_access_as_written(&self) -> bool {
+        true
+    }
 }
 
 // ============================================================================
 // YAML deserialization
 // ============================================================================
+
+/// A key that nothing reads is an error: with a misspelled `messages` or `observe`, a case would pass
+/// without checking what it says it checks.
+fn require_known_keys(node: &serde_yaml::Mapping, known: &[&str]) {
+    for key in node.keys() {
+        let key = key.as_str().unwrap_or_default();
+        assert!(known.contains(&key), "unknown key '{key}'");
+    }
+}
 
 #[derive(Deserialize)]
 struct RawTestCase {
@@ -233,6 +265,7 @@ fn parse_observations(observe_node: &serde_yaml::Value) -> Vec<Observation> {
         let map = item
             .as_mapping()
             .unwrap_or_else(|| panic!("observe item must be a map"));
+        require_known_keys(map, &["at", "point", "mode", "constraints"]);
 
         let label = parse_label_scalar(map.get("at").unwrap_or(&serde_yaml::Value::Null));
         let point = parse_point(map.get("point").unwrap_or(&serde_yaml::Value::Null));
@@ -289,7 +322,26 @@ fn parse_options(raw: &[String]) -> EbpfVerifierOptions {
             "simplify" => opts.verbosity_opts.simplify = true,
             "big_endian" => opts.runtime.big_endian = true,
             "!big_endian" => opts.runtime.big_endian = false,
-            other => panic!("Unknown option: {other}"),
+            other => {
+                // The integer limits of EbpfRuntimeConfig, by the name of the field (stack_size is the
+                // size of each stack frame; the whole stack is max_call_stack_frames of them).
+                let runtime = &mut opts.runtime;
+                let (field, value) = other.split_once('=').unwrap_or((other, ""));
+                let field = match field {
+                    "stack_size" => &mut runtime.subprogram_stack_size,
+                    "max_call_stack_frames" => &mut runtime.max_call_stack_frames,
+                    "max_inlined_calls" => &mut runtime.max_inlined_calls,
+                    "max_packet_size" => &mut runtime.max_packet_size,
+                    "max_loop_nesting_depth" => &mut runtime.max_loop_nesting_depth,
+                    "max_loop_iterations" => &mut runtime.max_loop_iterations,
+                    "max_map_fd_range" => &mut runtime.max_map_fd_range,
+                    _ => panic!("Unknown option: {other}"),
+                };
+                *field = value
+                    .parse()
+                    .unwrap_or_else(|_| panic!("Invalid value for option: {other}"));
+                runtime.validate().unwrap_or_else(|e| panic!("{e}"));
+            }
         }
     }
     opts
@@ -301,6 +353,49 @@ fn parse_invariant(raw: &[String]) -> StringInvariant {
         return StringInvariant::bottom();
     }
     StringInvariant::from_set(set)
+}
+
+/// An invariant that does not state a register's shared_access lets the program read and write the
+/// shared memory the register may point to, as a map without access flags does.
+fn with_default_shared_access(inv: &StringInvariant) -> StringInvariant {
+    if inv.is_bottom() {
+        return inv.clone();
+    }
+    let mut constraints = inv.value().clone();
+    for i in 0..=R10_STACK_POINTER.v {
+        let access = format!("r{i}.shared_access");
+        if !constraints.iter().any(|c| c.contains(&access)) {
+            constraints.insert(format!("{access}={}", EbpfMapAccess::ReadWrite as i32));
+        }
+    }
+    StringInvariant::from_set(constraints)
+}
+
+/// Extract the message that a test helper or the instruction parser panicked with.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+        .unwrap_or_else(|| "unknown panic".to_string())
+}
+
+/// A line that is no instruction is an error of the test, not a program with an undefined instruction
+/// in it.
+fn parse_code_line(
+    line: &str,
+    label_map: &BTreeMap<String, Label>,
+    platform: &dyn EbpfPlatform,
+) -> Instruction {
+    let context = format!("cannot parse instruction '{line}'");
+    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        parse_instruction_with_platform(line, label_map, Some(platform))
+    }));
+    match parsed {
+        Ok(Instruction::Undefined(_)) => panic!("{context}"),
+        Ok(ins) => ins,
+        Err(payload) => panic!("{context}: {}", panic_message(&*payload)),
+    }
 }
 
 fn parse_code_blocks(code: &serde_yaml::Value, platform: &dyn EbpfPlatform) -> InstructionSeq {
@@ -326,11 +421,7 @@ fn parse_code_blocks(code: &serde_yaml::Value, platform: &dyn EbpfPlatform) -> I
             if trimmed.is_empty() {
                 continue;
             }
-            let ins = parse_instruction_with_platform(trimmed, &label_map, Some(platform));
-            if matches!(ins, Instruction::Undefined(_)) && !trimmed.is_empty() {
-                // Only warn, don't fail — some instructions may be intentionally undefined
-                eprintln!("Warning: unparsed instruction: {trimmed}");
-            }
+            let ins = parse_code_line(trimmed, &label_map, platform);
             result.push((Label::new(pc), ins, None));
             pc += 1;
         }
@@ -361,9 +452,30 @@ fn load_suite(path: &str, platform: &dyn EbpfPlatform) -> Vec<TestCase> {
     let content =
         std::fs::read_to_string(path).unwrap_or_else(|e| panic!("Failed to read {path}: {e}"));
     let mut cases = Vec::new();
+    let mut names = BTreeSet::new();
     for doc in serde_yaml::Deserializer::from_str(&content) {
-        let raw: RawTestCase = RawTestCase::deserialize(doc)
+        let node = serde_yaml::Mapping::deserialize(doc)
             .unwrap_or_else(|e| panic!("Failed to parse YAML in {path}: {e}"));
+        require_known_keys(
+            &node,
+            &[
+                "test-case",
+                "expected-exception",
+                "options",
+                "pre",
+                "code",
+                "post",
+                "messages",
+                "observe",
+            ],
+        );
+        let raw: RawTestCase = serde_yaml::from_value(serde_yaml::Value::Mapping(node))
+            .unwrap_or_else(|e| panic!("Failed to parse YAML in {path}: {e}"));
+        assert!(
+            names.insert(raw.test_case.clone()),
+            "in YAML suite {path}: two test cases are named '{}'",
+            raw.test_case
+        );
 
         if raw.expected_exception.is_some() {
             // Exception fixture: try to parse, capture any panic as actual_exception.
@@ -380,13 +492,7 @@ fn load_suite(path: &str, platform: &dyn EbpfPlatform) -> Vec<TestCase> {
                 }
                 Err(panic_val) => {
                     // Extract panic message.
-                    let msg = if let Some(s) = panic_val.downcast_ref::<String>() {
-                        s.clone()
-                    } else if let Some(s) = panic_val.downcast_ref::<&str>() {
-                        (*s).to_string()
-                    } else {
-                        "unknown panic".to_string()
-                    };
+                    let msg = panic_message(&*panic_val);
                     cases.push(TestCase {
                         name: "<parse failed>".to_string(),
                         expected_exception,
@@ -457,28 +563,22 @@ fn run_test_case(test_case: &TestCase, platform: &TestPlatform) -> Option<Failur
     }
 
     // Build context
-    let ctx_descriptor: &'static EbpfCtxDescriptor = Box::leak(Box::new(EbpfCtxDescriptor {
-        size: 64,
-        data: 0,
-        end: 4,
-        meta: -1,
-    }));
     let program_type = EbpfProgramType {
         name: test_case.name.clone(),
-        ctx_descriptor: Some(ctx_descriptor),
+        ctx_descriptor: Some(&TEST_CTX),
         platform_specific_data: 0,
         section_prefixes: vec![],
         is_privileged: false,
         is_sleepable: false,
+        ctx_writable: true,
+        legacy_packet_access: true,
+        packet_writable: true,
+        ..Default::default()
     };
     let mut info = ProgramInfo {
         program_type,
-        map_descriptors: vec![EbpfMapDescriptor {
-            key_size: 4,
-            value_size: 4,
-            max_entries: 4,
-            ..Default::default()
-        }],
+        map_descriptors: Arc::new(vec![platform.test_map.clone()]),
+        runs_ctx_access_as_written: platform.runs_ctx_access_as_written(),
         ..ProgramInfo::default()
     };
 
@@ -522,7 +622,9 @@ fn run_test_case(test_case: &TestCase, platform: &TestPlatform) -> Option<Failur
         platform,
     };
 
-    let result = fwd_analyzer::analyze_with_entry(&prog, &test_case.pre, &ctx, &mut registry);
+    let entry = with_default_shared_access(&test_case.pre);
+    let result = fwd_analyzer::analyze_with_entry(&prog, &entry, &ctx, &mut registry)
+        .expect("Program::from_sequence has accepted the loop nesting");
 
     // Collect actual post-invariant
     let actual_post = result.invariant_at(&Label::exit(), &registry);
@@ -543,7 +645,7 @@ fn run_test_case(test_case: &TestCase, platform: &TestPlatform) -> Option<Failur
         let check = result.check_observation_at_label(
             &obs.label,
             obs.point,
-            &obs.constraints,
+            &with_default_shared_access(&obs.constraints),
             obs.mode,
             &ctx,
             &mut registry,
@@ -556,18 +658,7 @@ fn run_test_case(test_case: &TestCase, platform: &TestPlatform) -> Option<Failur
         }
     }
 
-    // Compare. A more-precise bottom post is acceptable when the expected post
-    // is top and messages match — this happens when upstream's abstract domain
-    // misses an unsat constraint that we detect (e.g. `assume r1 != r2` with
-    // concretely-equal map fds): upstream's YAML keeps `post: []` even when
-    // the unreachable message is emitted because upstream's zone domain stays
-    // non-bottom, while our port correctly reduces to bottom.
-    if actual_messages == test_case.expected_messages
-        && (actual_post == test_case.expected_post
-            || (actual_post.is_bottom()
-                && !test_case.expected_post.is_bottom()
-                && test_case.expected_post.value().is_empty()))
-    {
+    if actual_messages == test_case.expected_messages && actual_post == test_case.expected_post {
         return None;
     }
 
@@ -682,6 +773,7 @@ yaml_test_suite!(yaml_full64);
 yaml_test_suite!(yaml_jump);
 yaml_test_suite!(yaml_loop);
 yaml_test_suite!(yaml_map);
+yaml_test_suite!(yaml_map_access);
 yaml_test_suite!(yaml_movsx);
 yaml_test_suite!(yaml_muldiv);
 yaml_test_suite!(yaml_nonconvex);

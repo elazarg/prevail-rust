@@ -38,6 +38,10 @@ fn verify(asm: &str, options: &EbpfVerifierOptions) -> Result<(), String> {
         section_prefixes: vec![],
         is_privileged: false,
         is_sleepable: false,
+        ctx_writable: true,
+        legacy_packet_access: true,
+        packet_writable: true,
+        ..Default::default()
     };
     let mut info = ProgramInfo {
         program_type,
@@ -59,7 +63,7 @@ fn verify(asm: &str, options: &EbpfVerifierOptions) -> Result<(), String> {
         platform: &platform,
     };
     let mut registry = VariableRegistry::new();
-    let result = fwd_analyzer::analyze(&program, &ctx, &mut registry);
+    let result = fwd_analyzer::analyze(&program, &ctx, &mut registry).expect("analysis failed");
 
     if result.failed {
         let msg = result

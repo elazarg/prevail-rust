@@ -69,16 +69,149 @@ fn assume_cst_offsets_reg(
     match op {
         ConditionOp::EQ => eq(dst_offset, src_offset),
         ConditionOp::NE => neq(dst_offset, src_offset),
-        ConditionOp::GE | ConditionOp::SGE => geq(dst_offset.into(), src_offset.into()),
-        ConditionOp::LE | ConditionOp::SLE => leq(dst_offset.into(), src_offset.into()),
-        ConditionOp::GT | ConditionOp::SGT => gt(dst_offset.into(), src_offset.into()),
-        ConditionOp::SLT | ConditionOp::LT => gt(src_offset.into(), dst_offset.into()),
+        ConditionOp::GE => geq(dst_offset.into(), src_offset.into()),
+        ConditionOp::LE => leq(dst_offset.into(), src_offset.into()),
+        ConditionOp::GT => gt(dst_offset.into(), src_offset.into()),
+        ConditionOp::LT => gt(src_offset.into(), dst_offset.into()),
         _ => {
             // default: tautology dst_offset - dst_offset == 0
             expr_eq(
                 LinearExpression::from(dst_offset) - LinearExpression::from(dst_offset),
                 0i64.into(),
             )
+        }
+    }
+}
+
+/// Whether comparing two pointers of type `te` by their primary kind variable (the offset in the
+/// region, or the descriptor of a map) decides the comparison.
+///
+/// It does for the singleton regions only: context, stack and packet each have one base per run, so
+/// two pointers into one of them are ordered, and equal, exactly as their offsets are (while both lie
+/// within the region, see `is_within_region`).
+///
+/// It decides nothing for any other type, because the kind variable does not say which object is
+/// pointed to:
+/// - An offset into a map value, allocated memory, a socket or a kernel object is relative to
+///   whichever object the register points into, and two registers may point into different ones.
+///   Equal offsets are then different addresses, and unequal offsets may be one address: the elements
+///   of an array map lie back to back, so one past the end of an element (offset = value size) is the
+///   start of the next (offset 0).
+/// - A map descriptor names a shape, not a map. The result of a lookup in a map of maps carries the
+///   descriptor of the inner-map template whichever map the slot holds, so equal descriptors may be
+///   different maps (or one of them null), and maps looked up in two outer maps with different
+///   templates may be the same map (or both null).
+fn offsets_decide_pointer_comparison(te: TypeEncoding) -> bool {
+    TS_SINGLETON_PTR.contains(te)
+}
+
+/// Whether the pointer in `reg`, when it is a `te`, is known to lie within its region or one past its
+/// end.
+///
+/// Only there does what the analysis tracks of a pointer stand for its address. A region is an object
+/// in memory: it does not contain address zero and it does not wrap around the address space. So
+/// within it two pointers are ordered, and equal, as their offsets are, and a pointer is null only if
+/// it was null when the program got it. An offset, though, is an unbounded integer, while the address
+/// is the base plus the offset modulo 2^64. Outside the region two different offsets may be one
+/// address (r10 + 2^63 + 2^63 is r10), the larger offset may be the lower address, and a pointer that
+/// was not null may be zero (r1 + -r1).
+///
+/// The bounds are at least as wide as those the checker requires of a pointer that an unprivileged
+/// program compares (`ValidAccess` of width zero), so a comparison that the checker lets through is
+/// decided here as before. They are stated again because the checker requires nothing of a privileged
+/// program's comparisons: this is what keeps the transformer sound on its own.
+///
+/// A packet pointer may be compared past the end of the packet, as `data + 14 > data_end` is, so its
+/// ceiling is `max_packet_size`, a distance from the start over which a packet address is taken not to
+/// wrap. A pointer known to be inside the packet is a real address whatever the packet's length.
+///
+/// Only arithmetic moves a pointer, and arithmetic is admitted on these four types alone
+/// (`TS_POINTER`: the type constraints of `Bin`, which every program gets). A pointer of any other
+/// type is where the runtime put it.
+fn is_within_region(
+    state: &TypeToNumDomain,
+    ctx: &DomainContext,
+    reg: &Reg,
+    te: TypeEncoding,
+    registry: &mut VariableRegistry,
+) -> bool {
+    let r = reg_pack(reg, registry);
+    let between = |offset: Variable,
+                   floor: LinearExpression,
+                   ceiling: LinearExpression,
+                   registry: &VariableRegistry| {
+        state.values.entail(&geq(offset.into(), floor), registry)
+            && state.values.entail(&leq(offset.into(), ceiling), registry)
+    };
+    match te {
+        TypeEncoding::TStack => between(
+            r.stack_offset,
+            0i64.into(),
+            i64::from(ctx.runtime().total_stack_size()).into(),
+            registry,
+        ),
+        TypeEncoding::TCtx => {
+            let desc = ctx
+                .program_info
+                .program_type
+                .ctx_descriptor
+                .expect("missing program context descriptor");
+            between(
+                r.ctx_offset,
+                0i64.into(),
+                i64::from(desc.size).into(),
+                registry,
+            )
+        }
+        TypeEncoding::TPacket => {
+            let meta_offset = registry.meta_offset();
+            let packet_size = registry.packet_size();
+            let max_packet_size = i64::from(ctx.runtime().max_packet_size);
+            between(
+                r.packet_offset,
+                meta_offset.into(),
+                packet_size.into(),
+                registry,
+            ) || between(
+                r.packet_offset,
+                meta_offset.into(),
+                max_packet_size.into(),
+                registry,
+            )
+        }
+        TypeEncoding::TShared => between(
+            r.shared_offset,
+            0i64.into(),
+            r.shared_region_size.into(),
+            registry,
+        ),
+        _ => true,
+    }
+}
+
+/// Narrow a pointer compared with zero: the comparison tests whether it is null, provided the pointer
+/// is within its region (see `is_within_region`). Otherwise both outcomes remain.
+///
+/// Nullness is decided by uvalue alone. svalue is a kind variable of `T_NUM` (`type_to_kinds`): for a
+/// pointer it is meaningless, and join, meet and subsumption treat it so. Whatever it still holds,
+/// from when the register was a number or from a stack slot, is forgotten first, so that it cannot
+/// decide the branch.
+fn assume_pointer_null_check(
+    state: &mut TypeToNumDomain,
+    ctx: &DomainContext,
+    cond: &Condition,
+    dst_type: TypeEncoding,
+    registry: &mut VariableRegistry,
+) {
+    if admits_pointer_operands(cond) && is_within_region(state, ctx, &cond.left, dst_type, registry)
+    {
+        let dst = reg_pack(&cond.left, registry);
+        state.values.havoc(dst.svalue);
+        let constraints = state
+            .values
+            .assume_cst_imm(cond.op, cond.is64, dst.svalue, dst.uvalue, 0, registry);
+        for cst in &constraints {
+            state.values.add_constraint(cst, registry);
         }
     }
 }
@@ -145,7 +278,7 @@ pub fn ebpf_domain_transform(
         Instruction::Atomic(s) => transform_atomic(dom, s, ctx, registry)?,
         Instruction::LoadMapFd(s) => transform_load_map_fd(dom, s, ctx, registry)?,
         Instruction::LoadMapAddress(s) => transform_load_map_address(dom, s, ctx, registry)?,
-        Instruction::LoadPseudo(s) => transform_load_pseudo(dom, s, registry),
+        Instruction::LoadPseudo(s) => transform_load_pseudo(dom, s, ctx, registry),
         Instruction::Undefined(_) => { /* NOP */ }
         Instruction::IncrementLoopCounter(s) => {
             transform_increment_loop_counter(dom, s, ctx, registry)
@@ -300,6 +433,27 @@ fn havoc_subprogram_stack(
             &mut StackAccess::new(registry, big_endian),
         );
     }
+
+    // A pointer into the frame can outlive it (in r0, in a saved r6-r9, or spilled in a caller's
+    // frame) and be in bounds again in the next callee, which reuses these offsets. Its
+    // stack_numeric_size no longer describes the stack, so forget it as after a non-numeric store
+    // (see do_store_stack).
+    let stack_end = stack_start + i64::from(subprogram_stack_size);
+    for type_variable in dom.state.types.variables_with_type(T_STACK) {
+        let stack_offset = registry.kind_var(DataKind::StackOffsets, type_variable);
+        let stack_numeric_size = registry.kind_var(DataKind::StackNumericSizes, type_variable);
+        let ends_above_start = lt(
+            stack_start.into(),
+            LinearExpression::from(stack_offset) + LinearExpression::from(stack_numeric_size),
+        );
+        let starts_below_end = lt(stack_offset.into(), stack_end.into());
+        if dom.state.values.intersect(&ends_above_start, registry)
+            && dom.state.values.intersect(&starts_below_end, registry)
+        {
+            dom.state.values.havoc(stack_numeric_size);
+            recompute_stack_numeric_size_var(&mut dom.state, &dom.stack, type_variable, registry);
+        }
+    }
 }
 
 fn forget_packet_pointers(
@@ -361,10 +515,14 @@ fn do_load_map_address(
         .get_map_descriptor(mapfd)
         .ok_or_else(|| VerificationError::new(format!("map_fd {mapfd} not found")))?;
     let map_type = ctx.platform.get_map_type(desc.map_type);
-    if map_type.value_type == EbpfMapValueType::Program {
-        return Err(VerificationError::new(
-            "Cannot load address of program map type - only data maps are supported".to_string(),
-        ));
+    // A map of maps stores map references, which a later lookup is modelled to return as typed map
+    // fds (see transform_call); handing out a data pointer to the same slot would let the program
+    // forge them. Only maps whose values are plain data may have their address taken.
+    if map_type.value_type != EbpfMapValueType::Any {
+        return Err(VerificationError::new(format!(
+            "Cannot load address of a value of map type {} - only data maps are supported",
+            map_type.name
+        )));
     }
     dom.state
         .forget_type_dependent_values_reg(dst_reg, registry);
@@ -376,34 +534,50 @@ fn do_load_map_address(
     dom.state
         .values
         .assign_i64(dst.shared_region_size, desc.value_size as i64, registry);
+    dom.state
+        .values
+        .assign_i64(dst.shared_access, desc.program_access as i64, registry);
     assign_valid_ptr(dom, dst_reg, false, ctx, registry);
     Ok(())
-}
-
-fn merge_imm32_to_u64(lo: i32, hi: i32) -> u64 {
-    (lo as u32 as u64) | ((hi as u32 as u64) << 32)
 }
 
 fn transform_load_pseudo(
     dom: &mut EbpfDomain,
     pseudo: &LoadPseudo,
+    ctx: &DomainContext,
     registry: &mut VariableRegistry,
 ) {
     match pseudo.addr.kind {
         PseudoAddressKind::CodeAddr => {
+            // The register holds the address of a function, which is never null and which the program
+            // must not learn: like any pointer, its uvalue says only that. Which function it is, by
+            // the label of its first instruction, is kept apart in func_offset. Holding the label in
+            // uvalue would make a pointer to the function at label 0 look null, and its null check
+            // prune live code.
             let dst = reg_pack(&pseudo.dst, registry);
-            let imm64 = merge_imm32_to_u64(pseudo.addr.imm, pseudo.addr.next_imm);
             dom.state
                 .forget_type_dependent_values_reg(&pseudo.dst, registry);
             dom.state
-                .values
-                .assign_i64(dst.uvalue, imm64 as i64, registry);
+                .assign_type_encoding(&pseudo.dst, T_FUNC, registry);
+            assign_valid_ptr(dom, &pseudo.dst, false, ctx, registry);
             dom.state
                 .values
-                .inner_mut()
-                .overflow_bounds(dst.uvalue, 64, false, registry);
+                .assign_i64(dst.func_offset, i64::from(pseudo.addr.imm), registry);
+        }
+        PseudoAddressKind::FuncAddr => {
+            // The address of a function that the loader did not resolve to a label: a function
+            // pointer, so not null and not a number, whose func_offset is unknown. It can be tested,
+            // copied and spilled, but it is not a valid callback target.
+            dom.state
+                .forget_type_dependent_values_reg(&pseudo.dst, registry);
             dom.state
                 .assign_type_encoding(&pseudo.dst, T_FUNC, registry);
+            assign_valid_ptr(dom, &pseudo.dst, false, ctx, registry);
+        }
+        PseudoAddressKind::ExternAddr => {
+            // The address of an extern symbol that the loader resolves: any number.
+            dom.state.havoc_register(&pseudo.dst, registry);
+            dom.state.assign_type_encoding(&pseudo.dst, T_NUM, registry);
         }
         PseudoAddressKind::VariableAddr
         | PseudoAddressKind::MapByIdx
@@ -468,10 +642,53 @@ fn recompute_stack_numeric_size_reg(
     recompute_stack_numeric_size_var(state, stack, type_variable, registry);
 }
 
+/// Move a stack pointer's stack_numeric_size along with the pointer, which has advanced by `advance`
+/// bytes. Precondition: `advance` >= 0 in every state of `state`; the callers havoc the size when the
+/// pointer may move down.
+///
+/// Invariant: every constraint on a register's (or a spilled cell's) stack_numeric_size held by the
+/// numeric domain is true of N, the length of the run of numeric bytes that starts at its
+/// stack_offset. The domain keeps no constant upper bound on these variables
+/// (`VariableRegistry::is_min_only`), since a constant is only ever proved as a lower bound on N, but
+/// it does keep relations between them, such as the equality a register copy creates. Join, meet and
+/// widening are sound for such true facts, so the transfer functions must not record a relation that
+/// can be false.
+///
+/// Let N be the run at the old offset and N' the run at the new one. If the `advance` skipped bytes
+/// are all numeric (advance <= N), then N' = N - advance exactly, and recording that equality is
+/// sound. Otherwise N' is unrelated to N: a skipped byte may be a pointer and any number of numeric
+/// bytes may follow. Recording N' = N - advance then would bound N from below by N' + advance, so a
+/// later proof of numeric bytes at the new pointer (in a meet) would raise the size of the old one,
+/// e.g., of a copy that still points at a spilled pointer (ANT-2026-5BZGMKXJ). In that case forget the
+/// size and recompute what the stack contents prove.
+fn advance_stack_numeric_size(
+    state: &mut TypeToNumDomain,
+    stack: &ArrayDomain,
+    reg: &Reg,
+    advance: LinearExpression,
+    registry: &mut VariableRegistry,
+) {
+    let size = reg_pack(reg, registry).stack_numeric_size;
+    if state
+        .values
+        .entail(&leq(advance.clone(), size.into()), registry)
+    {
+        let remaining = LinearExpression::from(size) - advance;
+        state.values.assign_expr(size, &remaining, registry);
+    } else {
+        state.values.havoc(size);
+        recompute_stack_numeric_size_reg(state, stack, reg, registry);
+    }
+}
+
 // ============================================================================
 // Stack load
 // ============================================================================
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "remaining args are all semantically distinct (state, stack, destination, address, width, base register, offset, access context)"
+)]
 fn do_load_stack(
     state: &mut TypeToNumDomain,
     stack: &mut ArrayDomain,
@@ -479,12 +696,20 @@ fn do_load_stack(
     symb_addr: &LinearExpression,
     width: i32,
     src_reg: &Reg,
+    offset: i32,
     access: &mut StackAccess<'_>,
 ) {
     let addr = state.values.eval_interval(symb_addr, access.registry);
     let src_pack = reg_pack(src_reg, access.registry);
-    let width_cst = leq((width as i64).into(), src_pack.stack_numeric_size.into());
-    if state.values.entail(&width_cst, access.registry) {
+    // stack_numeric_size counts numeric bytes from src_reg.stack_offset upwards, while the load starts
+    // `offset` bytes away from it: it says nothing about the bytes below, and only size - offset bytes
+    // remain above.
+    let width_cst = leq(
+        i64::from(width).into(),
+        LinearExpression::from(src_pack.stack_numeric_size)
+            - LinearExpression::from(i64::from(offset)),
+    );
+    if offset >= 0 && state.values.entail(&width_cst, access.registry) {
         state.assign_type_encoding(target_reg, T_NUM, access.registry);
     } else {
         let loaded_type = stack.load_type(&addr, width, access.registry);
@@ -639,21 +864,31 @@ fn do_load_ctx(
             state
                 .values
                 .assign_var(target.packet_offset, packet_size, registry);
-            // EXPERIMENTAL: Explicit upper bound since packet_size is min_only.
+            // The packet is not bounded by max_packet_size. Helpers that reallocate it set its length
+            // from their arguments (bpf_msg_pull_data, bpf_msg_push_data, bpf_skb_pull_data), and XDP
+            // and tc see 65549-byte frames from ordinary loopback traffic. Bounding packet_offset by
+            // max_packet_size here would make the code behind `data_end - data > max_packet_size`
+            // unreachable, and so never checked. max_packet_size only limits comparison operands that
+            // are not known to lie inside the packet (see check_valid_access).
+            //
+            // The one bound kept is the 32-bit cap the model puts on every pointer (see ptr_max): the
+            // linear part of a packet is one kernel allocation, and the largest one Linux can make
+            // (KMALLOC_MAX_SIZE: 4 MiB with 4 KiB pages) is far below 2 GiB. It keeps
+            // `data_end - data` a number that fits a signed 32-bit register, so `(u32)len` is exact.
             state.values.add_constraint(
-                &lt(
-                    target.packet_offset.into(),
-                    (ctx.runtime().max_packet_size as i64).into(),
-                ),
+                &leq(target.packet_offset.into(), i64::from(i32::MAX).into()),
                 registry,
             );
         }
     } else if *addr == meta_num {
         if width == offset_width {
-            let meta_offset = registry.meta_offset();
+            // The field holds data_meta_offset, which need not be meta_offset (the lowest accessible
+            // offset): aliasing the two would make data_meta > data unreachable and leave whatever a
+            // program hides behind that guard unchecked. Every load reads the same field value.
+            let data_meta_offset = registry.data_meta_offset();
             state
                 .values
-                .assign_var(target.packet_offset, meta_offset, registry);
+                .assign_var(target.packet_offset, data_meta_offset, registry);
         }
     } else {
         if may_touch_ptr {
@@ -667,9 +902,13 @@ fn do_load_ctx(
     }
     if width == offset_width {
         state.assign_type_encoding(target_reg, T_PACKET, registry);
+        // The pointer may be null: Linux hands sk_msg programs data == data_end == NULL when the
+        // payload is shared with user space (sendpage/sendfile). A positive lower bound would make
+        // the fall-through edge of a `data == 0` test bottom and leave the code behind it unchecked.
+        // Packet accesses are bounded through packet_offset/packet_size, not through uvalue.
         state
             .values
-            .add_constraint(&leq(4098i64.into(), target.uvalue.into()), registry);
+            .add_constraint(&leq(0i64.into(), target.uvalue.into()), registry);
         state.values.add_constraint(
             &leq(target.uvalue.into(), ctx.runtime().ptr_max().into()),
             registry,
@@ -725,6 +964,7 @@ fn do_load(
             &addr,
             width,
             &b.access.basereg,
+            offset,
             &mut StackAccess::new(registry, ctx.runtime().big_endian),
         );
         return;
@@ -760,6 +1000,7 @@ fn do_load(
                         &addr,
                         width,
                         &basereg,
+                        offset,
                         &mut StackAccess::new(registry, ctx.runtime().big_endian),
                     );
                 }
@@ -810,6 +1051,12 @@ fn do_store_stack(
     let must_be_num;
     if let Some(val_reg) = opt_val_reg {
         if !state.types.is_initialized_reg(val_reg, access.registry) {
+            // The register may hold anything, including a pointer, so treat this as a non-numeric
+            // store of unknown type: every byte the store may reach must stop being numeric.
+            // havoc_type above only clears num_bytes for a constant address; store_type also covers
+            // the whole range of a non-constant one. The type cell it returns, if any, is left
+            // unconstrained.
+            stack.store_type(&mut state.types, &addr, &width, false, access);
             stack.havoc(&mut state.values, DataKind::Svalues, &addr, &width, access);
             stack.havoc(&mut state.values, DataKind::Uvalues, &addr, &width, access);
             // Skip the rest when source is uninitialized.
@@ -818,8 +1065,8 @@ fn do_store_stack(
             update_stack_numeric_size_after_store(
                 state,
                 stack,
-                symb_addr,
-                exact_width,
+                &addr,
+                &width,
                 must_be_num,
                 access.registry,
             );
@@ -903,8 +1150,8 @@ fn do_store_stack(
     update_stack_numeric_size_after_store(
         state,
         stack,
-        symb_addr,
-        exact_width,
+        &addr,
+        &width,
         must_be_num,
         access.registry,
     );
@@ -914,8 +1161,8 @@ fn do_store_stack(
 fn update_stack_numeric_size_after_store(
     state: &mut TypeToNumDomain,
     stack: &ArrayDomain,
-    symb_addr: &LinearExpression,
-    exact_width: i32,
+    addr: &Interval,
+    width: &Interval,
     must_be_num: bool,
     registry: &mut VariableRegistry,
 ) {
@@ -932,17 +1179,19 @@ fn update_stack_numeric_size_after_store(
         let stack_numeric_size_variable =
             registry.kind_var(DataKind::StackNumericSizes, *type_variable);
 
-        // See if the variable's numeric interval overlaps with changed bytes.
-        let cst1 = leq(
-            symb_addr.clone(),
-            LinearExpression::from(stack_offset_variable)
-                + LinearExpression::from(stack_numeric_size_variable),
-        );
-        let cst2 = geq(
-            symb_addr.clone() + LinearExpression::from(exact_width as i64),
-            stack_offset_variable.into(),
-        );
-        if state.values.intersect(&cst1, registry) && state.values.intersect(&cst2, registry) {
+        // See if the variable's numeric interval may overlap with changed bytes.
+        // Compare interval bounds instead of calling intersect(): intersect() copies the whole
+        // numeric domain, and this loop runs on every stack store for every stack-typed variable,
+        // including every stack pointer spilled to the stack. The bounds over-approximate the
+        // relational answer, so no required update is skipped; a spurious overlap only recomputes.
+        let numeric_start = state
+            .values
+            .eval_interval_var(stack_offset_variable, registry);
+        let numeric_end = &numeric_start
+            + &state
+                .values
+                .eval_interval_var(stack_numeric_size_variable, registry);
+        if addr.lb() <= numeric_end.ub() && (addr + width).ub() >= numeric_start.lb() {
             if !must_be_num {
                 state.values.havoc(stack_numeric_size_variable);
             }
@@ -993,6 +1242,23 @@ fn do_mem_store(
         }
     }
     let basereg = b.access.basereg;
+    if !dom
+        .state
+        .types
+        .may_have_type_reg(&basereg, T_STACK, registry)
+    {
+        return;
+    }
+    // do_store_stack marks the written bytes numeric in the stack domain, which is shared by
+    // every type branch and not re-joined by join_over_types. When the base may also be a
+    // non-stack pointer, the stack is unchanged on that path, so join the pre-store stack back in.
+    let pre_stack = dom
+        .state
+        .types
+        .iterate_types(&basereg, registry)
+        .iter()
+        .any(|&te| te != T_STACK)
+        .then(|| dom.stack.clone());
     let big_endian = ctx.runtime().big_endian;
     let stack = &mut dom.stack;
     dom.state = dom
@@ -1015,6 +1281,9 @@ fn do_mem_store(
             }
             // do nothing for any other type
         });
+    if let Some(pre_stack) = &pre_stack {
+        dom.stack.join_assign(pre_stack);
+    }
 }
 
 // ============================================================================
@@ -1030,7 +1299,7 @@ fn add_to_reg(
 ) {
     let dst = reg_pack(dst_reg, registry);
     let n = Number::from(imm);
-    if dom.state.types.may_have_type_reg(dst_reg, T_NUM, registry) {
+    if dom.state.types.is_in_group(dst_reg, TS_NUM, registry) {
         // T_NUM: the standard coupled signed/unsigned overflow on both halves.
         dom.state.values.inner_mut().add_overflow_num(
             dst.svalue,
@@ -1039,16 +1308,29 @@ fn add_to_reg(
             finite_width,
             registry,
         );
-        if !dom.state.types.is_in_group(dst_reg, TS_NUM, registry) {
-            // The destination may also be a pointer (a {number, pointer} union). The numeric
-            // path above does not advance any pointer offset, so invalidate them rather than
-            // leaving a stale offset that a later bounds check would reason from.
-            dom.state.havoc_offsets(dst_reg, registry);
+    } else if dom.state.types.may_have_type_reg(dst_reg, T_NUM, registry) {
+        // The destination may also be a pointer (a {number, pointer} union). svalue describes
+        // only the numeric alternative while uvalue is shared by every alternative, so advance
+        // each on its own: add_overflow() would recompute uvalue from svalue and thereby drop
+        // the pointer's address from it.
+        let values = dom.state.values.inner_mut();
+        for value in [dst.svalue, dst.uvalue] {
+            values.apply_binop_var_num(
+                FiniteBinOp::Arith(ArithBinOp::ADD),
+                value,
+                value,
+                &n,
+                finite_width,
+                registry,
+            );
         }
+        values.overflow_bounds_pair(dst.svalue, dst.uvalue, finite_width, registry);
+        // This path does not advance any pointer offset, so invalidate them rather than
+        // leaving a stale offset that a later bounds check would reason from.
+        dom.state.havoc_offsets(dst_reg, registry);
     } else {
-        // Pointer-only: advance the pointer's offset (e.g. packet_offset) and
-        // drive svalue from uvalue+imm. svalue must not be touched as a signed
-        // value here — it carries no meaning for non-T_NUM registers.
+        // Pointer-only: advance the pointer's offset (e.g. packet_offset) and uvalue. svalue
+        // carries no meaning for non-T_NUM registers, and is forgotten.
         // Advance the primary kind variable of every type the register may have. Each such
         // variable is meaningful only while the register has its type, so advancing all of them
         // is exact for every alternative and relates no variable to another type's.
@@ -1066,6 +1348,7 @@ fn add_to_reg(
             finite_width,
             registry,
         );
+        dom.state.values.havoc(dst.svalue); // A pointer has no svalue.
     }
     if dom
         .state
@@ -1073,10 +1356,7 @@ fn add_to_reg(
         .may_have_type_reg(dst_reg, T_STACK, registry)
     {
         if imm > 0 {
-            dom.state
-                .values
-                .inner_mut()
-                .sub_num(dst.stack_numeric_size, &n, registry);
+            advance_stack_numeric_size(&mut dom.state, &dom.stack, dst_reg, imm.into(), registry);
         } else if imm < 0 {
             dom.state.values.havoc(dst.stack_numeric_size);
         }
@@ -1158,83 +1438,78 @@ fn ashr_to_reg(
 // Instruction transformers
 // ============================================================================
 
+/// The checker restricts which comparisons unprivileged programs may make, but privileged programs
+/// are not checked, so each case below narrows only what holds regardless of where regions lie.
+/// A pointer compared with anything but a same-region pointer or zero yields no information, and
+/// neither does a pointer that may have left its region (see `is_within_region`).
 fn transform_assume(
     dom: &mut EbpfDomain,
     s: &Assume,
-    _ctx: &DomainContext,
+    ctx: &DomainContext,
     registry: &mut VariableRegistry,
 ) {
     if dom.is_bottom() {
         return;
     }
     let cond = &s.cond;
-    let dst = reg_pack(&cond.left, registry);
+    let left = &cond.left;
+    let dst = reg_pack(left, registry);
     match &cond.right {
         Value::Reg(src_reg) => {
             let src = reg_pack(src_reg, registry);
-            let left_reg = cond.left;
-            let op = cond.op;
-            let is64 = cond.is64;
-            if dom.state.types.same_type(&cond.left, src_reg, registry) {
-                dom.state =
-                    dom.state
-                        .join_over_types(&left_reg, registry, |state, te, registry| {
-                            if te == T_NUM {
+            dom.state = dom
+                .state
+                .join_over_types(left, registry, |state, dst_type, registry| {
+                    *state =
+                        state.join_over_types(src_reg, registry, |state, src_type, registry| {
+                            if dst_type == T_NUM && src_type == T_NUM {
                                 let constraints = state.values.assume_cst_reg(
-                                    op, is64, dst.svalue, dst.uvalue, src.svalue, src.uvalue,
-                                    registry,
+                                    cond.op, cond.is64, dst.svalue, dst.uvalue, src.svalue,
+                                    src.uvalue, registry,
                                 );
                                 for cst in &constraints {
                                     state.values.add_constraint(cst, registry);
                                 }
-                            } else {
-                                // Either pointers to a singleton region,
-                                // or an equality comparison on map descriptors/pointers to
-                                // non-singleton locations
-                                if let Some(dst_offset) =
-                                    get_type_offset_variable(&left_reg, te, registry)
+                            } else if dst_type == src_type {
+                                if admits_pointer_operands(cond)
+                                    && offsets_decide_pointer_comparison(dst_type)
+                                    && is_within_region(state, ctx, left, dst_type, registry)
+                                    && is_within_region(state, ctx, src_reg, src_type, registry)
+                                    && let Some(dst_offset) =
+                                        get_type_offset_variable(left, dst_type, registry)
                                     && let Some(src_offset) =
-                                        get_type_offset_variable(src_reg, te, registry)
+                                        get_type_offset_variable(src_reg, src_type, registry)
                                 {
                                     state.values.add_constraint(
-                                        &assume_cst_offsets_reg(op, dst_offset, src_offset),
+                                        &assume_cst_offsets_reg(cond.op, dst_offset, src_offset),
                                         registry,
                                     );
                                 }
+                            } else if src_type == T_NUM {
+                                let src_is_zero = expr_eq(src.svalue.into(), 0i64.into());
+                                if state.values.entail(&src_is_zero, registry) {
+                                    assume_pointer_null_check(state, ctx, cond, dst_type, registry);
+                                }
                             }
                         });
-            } else if dom
-                .state
-                .types
-                .entail_type(reg_type(src_reg, registry), T_NUM)
-            {
-                // Different types but src is a number — apply only numeric constraints.
-                // This does not split dst by concrete type via join_over_types: the numeric
-                // constraints are applied to the global state across all type possibilities.
-                // This is sound (pointer registers carry meaningful svalue/uvalue bounds)
-                // but less precise than a type-split approach for non-numeric type paths.
-                let constraints = dom.state.values.assume_cst_reg(
-                    op, is64, dst.svalue, dst.uvalue, src.svalue, src.uvalue, registry,
-                );
-                for cst in &constraints {
-                    dom.state.values.add_constraint(cst, registry);
-                }
-            } else {
-                // Different types and src is not a number.
-                // The checker may not have seen this Assume (e.g., implicit Assume or
-                // CFG-split edge), so go to bottom conservatively.
-                dom.state.set_to_bottom();
-            }
+                });
         }
         Value::Imm(imm_val) => {
             let imm = imm_val.v as i64;
-            let constraints = dom
+            dom.state = dom
                 .state
-                .values
-                .assume_cst_imm(cond.op, cond.is64, dst.svalue, dst.uvalue, imm, registry);
-            for cst in &constraints {
-                dom.state.values.add_constraint(cst, registry);
-            }
+                .join_over_types(left, registry, |state, dst_type, registry| {
+                    if dst_type == T_NUM {
+                        let constraints = state.values.assume_cst_imm(
+                            cond.op, cond.is64, dst.svalue, dst.uvalue, imm, registry,
+                        );
+                        for cst in &constraints {
+                            state.values.add_constraint(cst, registry);
+                        }
+                    } else if imm == 0 {
+                        assume_pointer_null_check(state, ctx, cond, dst_type, registry);
+                    }
+                });
         }
     }
 }
@@ -1370,6 +1645,12 @@ fn transform_exit(
 ) {
     if dom.is_bottom() {
         return;
+    }
+    if a.after_tail_call {
+        dom.state
+            .havoc_register_except_type(&R0_RETURN_VALUE, registry);
+        dom.state
+            .assign_type_encoding(&R0_RETURN_VALUE, T_NUM, registry);
     }
     let prefix = &a.stack_frame_prefix;
     if prefix.is_empty() {
@@ -1586,12 +1867,14 @@ fn transform_call(
             | ArgSingleKind::ConstSizeOrZero => {
                 // Do nothing.
             }
-            ArgSingleKind::PtrToWritableLong | ArgSingleKind::PtrToWritableInt => {
-                // Fixed-width writable pointer: helper may store a number there.
-                let width = if matches!(param.kind, ArgSingleKind::PtrToWritableLong) {
-                    Interval::from_i64(8)
-                } else {
-                    Interval::from_i64(4)
+            ArgSingleKind::PtrToWritableMapValue => {
+                // Map-value-sized writable pointer: the helper may store a number at the pointed-to
+                // location. ValidMapKeyValue already requires these bytes to be numeric, and they
+                // remain so whether or not the helper writes them; only their previous contents must
+                // be forgotten.
+                let width = match &maybe_fd_reg {
+                    Some(fd_reg) => dom.get_map_value_size(fd_reg, ctx, registry),
+                    None => Interval::top(),
                 };
                 let reg = param.reg;
                 let big_endian = ctx.runtime().big_endian;
@@ -1615,9 +1898,56 @@ fn transform_call(
                                 &mut StackAccess::new(registry, big_endian),
                             );
                         }
-                        // Keep numeric stack initialization scoped to stack-typed pointers only.
-                        stack.store_numbers(&addr, &width);
                     });
+            }
+            ArgSingleKind::PtrToWritableLong | ArgSingleKind::PtrToWritableInt => {
+                // Fixed-width writable pointer: helper may store a number there.
+                let width = if matches!(param.kind, ArgSingleKind::PtrToWritableLong) {
+                    Interval::from_i64(8)
+                } else {
+                    Interval::from_i64(4)
+                };
+                let reg = param.reg;
+                let big_endian = ctx.runtime().big_endian;
+                let stack = &mut dom.stack;
+                let mut only_stack = true;
+                let mut stack_addr: Option<Interval> = None;
+                dom.state = dom
+                    .state
+                    .join_over_types(&reg, registry, |state, te, registry| {
+                        if te != T_STACK {
+                            only_stack = false;
+                            return;
+                        }
+                        let Some(offset) = get_type_offset_variable(&reg, te, registry) else {
+                            only_stack = false;
+                            return;
+                        };
+                        let addr = state.values.eval_interval_var(offset, registry);
+                        stack_addr = Some(addr);
+                        for kind in iterate_kinds() {
+                            stack.havoc(
+                                &mut state.values,
+                                kind,
+                                &addr,
+                                &width,
+                                &mut StackAccess::new(registry, big_endian),
+                            );
+                        }
+                        // iterate_kinds() covers the value kinds only; forget the type cells as
+                        // well (see PtrToWritableMem below).
+                        stack.havoc_type(
+                            &mut state.types,
+                            &addr,
+                            &width,
+                            &mut StackAccess::new(registry, big_endian),
+                        );
+                    });
+                // As for PtrToWritableMem below: store_numbers mutates the shared stack domain,
+                // so it runs only when the pointer is definitely stack.
+                if only_stack && let Some(addr) = stack_addr {
+                    dom.stack.store_numbers(&addr, &width);
+                }
             }
         }
     }
@@ -1627,7 +1957,7 @@ fn transform_call(
             ArgPairKind::PtrToReadableMem => {
                 // Do nothing. No side effect allowed.
             }
-            ArgPairKind::PtrToWritableMem => {
+            ArgPairKind::PtrToWritableMem | ArgPairKind::PtrToReadWriteMem => {
                 // The called function may overwrite the pointed-to memory, so a
                 // stack-typed pointer requires havocing the covered stack cells.
                 // Compute the stack address per type inside join_over_types
@@ -1668,6 +1998,18 @@ fn transform_call(
                                     &mut StackAccess::new(registry, big_endian),
                                 );
                             }
+                            // iterate_kinds() covers the value kinds only. The type cells must go
+                            // too: store_numbers below only marks the bytes numeric for a constant
+                            // address and width, so otherwise a spilled pointer would keep its type
+                            // after the helper overwrote its bytes. This must follow the value havoc,
+                            // which can only split a partially overwritten numeric cell while its
+                            // bytes are still marked numeric.
+                            stack.havoc_type(
+                                &mut state.types,
+                                &addr,
+                                &width,
+                                &mut StackAccess::new(registry, big_endian),
+                            );
                         } else {
                             only_stack = false;
                         }
@@ -1690,24 +2032,21 @@ fn transform_call(
     dom.state.values.havoc(r0_pack.stack_numeric_size);
 
     // Set r0 as a nullable T_SHARED pointer at offset 0.
-    // If region_size is known, constrain it; otherwise havoc to prevent stale values.
-    let assign_shared_map_value =
-        |dom: &mut EbpfDomain, region_size: Option<&Interval>, registry: &mut VariableRegistry| {
-            dom.state
-                .forget_type_dependent_values_reg(&r0_reg, registry);
-            dom.state.assign_type_encoding(&r0_reg, T_SHARED, registry);
-            assign_valid_ptr(dom, &r0_reg, true, ctx, registry);
-            dom.state
-                .values
-                .assign_i64(r0_pack.shared_offset, 0, registry);
-            if let Some(region_size) = region_size {
-                dom.state
-                    .values
-                    .set(r0_pack.shared_region_size, region_size, registry);
-            } else {
-                dom.state.values.havoc(r0_pack.shared_region_size);
-            }
-        };
+    let assign_nullable_shared_pointer = |dom: &mut EbpfDomain, registry: &mut VariableRegistry| {
+        dom.state
+            .forget_type_dependent_values_reg(&r0_reg, registry);
+        dom.state.assign_type_encoding(&r0_reg, T_SHARED, registry);
+        assign_valid_ptr(dom, &r0_reg, true, ctx, registry);
+        dom.state
+            .values
+            .assign_i64(r0_pack.shared_offset, 0, registry);
+    };
+    // r0 points into a region of unknown size and access; havoc both to prevent stale values.
+    let assign_unknown_shared_value = |dom: &mut EbpfDomain, registry: &mut VariableRegistry| {
+        assign_nullable_shared_pointer(dom, registry);
+        dom.state.values.havoc(r0_pack.shared_region_size);
+        dom.state.values.havoc(r0_pack.shared_access);
+    };
 
     if call.contract.is_map_lookup {
         // Map lookup is the only way to get a null pointer.
@@ -1730,18 +2069,28 @@ fn transform_call(
                         registry,
                     )?;
                 } else {
-                    assign_shared_map_value(dom, None, registry);
+                    assign_unknown_shared_value(dom, registry);
                 }
                 break 'resolve true;
             }
-            // Regular map: r0 is a shared pointer with known value size.
-            let map_value_size = dom.get_map_value_size(fd_reg, ctx, registry);
-            assign_shared_map_value(dom, Some(&map_value_size), registry);
+            // Regular map: r0 points into a value of one of the maps that fd_reg may refer to.
+            assign_nullable_shared_pointer(dom, registry);
+            let value_size = dom.get_map_value_size(fd_reg, ctx, registry);
+            dom.state
+                .values
+                .set(r0_pack.shared_region_size, &value_size, registry);
+            let access = dom.get_map_program_access(fd_reg, ctx, registry);
+            dom.state
+                .values
+                .set(r0_pack.shared_access, &access, registry);
             true
         };
         if !resolved {
-            assign_shared_map_value(dom, None, registry);
+            assign_unknown_shared_value(dom, registry);
         }
+    } else if let Some(return_arg) = &call.contract.return_arg {
+        // r0 is the argument itself, so it keeps the argument's type and offsets.
+        dom.state.assign_reg(&r0_reg, return_arg, registry);
     } else if let Some(return_ptr_type) = call.contract.return_ptr_type {
         dom.state
             .forget_type_dependent_values_reg(&r0_reg, registry);
@@ -1770,6 +2119,11 @@ fn transform_call(
         } else {
             dom.state.havoc_offsets(&r0_reg, registry);
         }
+    } else if call.contract.return_void {
+        // The call may fall through without writing r0 (a failed tail call), so r0 still holds
+        // whatever it held before and must not be retyped as a number: treat it like the scratched
+        // r1-r5.
+        dom.state.havoc_register(&r0_reg, registry);
     } else {
         dom.state.havoc_register_except_type(&r0_reg, registry);
         dom.state.assign_type_encoding(&r0_reg, T_NUM, registry);
@@ -1820,10 +2174,10 @@ fn transform_callx(
     if let Some(sn) = src_interval.singleton()
         && let Some(imm) = sn.to_i32()
     {
-        if !ctx.platform.is_helper_usable(imm) {
+        let call = make_call(imm, ctx.platform);
+        if !call.is_supported {
             return Ok(());
         }
-        let call = make_call(imm, ctx.platform);
         transform_call(dom, &call, ctx, registry)?;
     }
     Ok(())
@@ -2128,10 +2482,17 @@ fn transform_bin(
                                                 finite_width,
                                                 registry,
                                             );
+                                            // A pointer has no svalue.
+                                            state.values.havoc(dst_p.svalue);
                                             if src_type == T_SHARED {
                                                 state.values.assign_var(
                                                     dst_p.shared_region_size,
                                                     src_p.shared_region_size,
+                                                    registry,
+                                                );
+                                                state.values.assign_var(
+                                                    dst_p.shared_access,
+                                                    src_p.shared_access,
                                                     registry,
                                                 );
                                             }
@@ -2171,18 +2532,13 @@ fn transform_bin(
                                                             registry,
                                                         );
                                                     } else {
-                                                        state
-                                                            .values
-                                                            .inner_mut()
-                                                            .apply_signed_var_var(
-                                                                FiniteBinOp::Arith(ArithBinOp::SUB),
-                                                                dst_p.stack_numeric_size,
-                                                                dst_p.stack_numeric_size,
-                                                                dst_p.stack_numeric_size,
-                                                                src_p.svalue,
-                                                                0,
-                                                                registry,
-                                                            );
+                                                        advance_stack_numeric_size(
+                                                            state,
+                                                            stack,
+                                                            &dst_reg_copy,
+                                                            src_p.svalue.into(),
+                                                            registry,
+                                                        );
                                                     }
                                                 }
                                             }
@@ -2195,6 +2551,8 @@ fn transform_bin(
                                                 finite_width,
                                                 registry,
                                             );
+                                            // A pointer has no svalue.
+                                            state.values.havoc(dst_p.svalue);
                                         } else if dst_type == T_NUM && src_type == T_NUM {
                                             let dst_p = reg_pack(&dst_reg_copy, registry);
                                             let src_p = reg_pack(&src_reg, registry);
@@ -2273,7 +2631,7 @@ fn transform_bin(
                     } else {
                         // We're not sure that lhs and rhs are the same type.
                         if dom.state.types.is_in_group(&src_reg, TS_NUM, registry) {
-                            if dom.state.types.may_have_type_reg(&bin.dst, T_NUM, registry) {
+                            if dom.state.types.is_in_group(&bin.dst, TS_NUM, registry) {
                                 dom.state.values.inner_mut().sub_overflow_var(
                                     dst.svalue,
                                     dst.uvalue,
@@ -2281,12 +2639,31 @@ fn transform_bin(
                                     finite_width,
                                     registry,
                                 );
-                                if !dom.state.types.is_in_group(&bin.dst, TS_NUM, registry) {
-                                    // {number, pointer} union: the numeric path does not advance any
-                                    // pointer offset, so invalidate them rather than leaving a stale
-                                    // offset (see add()).
-                                    dom.state.havoc_offsets(&bin.dst, registry);
+                            } else if dom.state.types.may_have_type_reg(&bin.dst, T_NUM, registry) {
+                                // {number, pointer} union: advance the number-only svalue and the
+                                // shared uvalue each on its own, and invalidate the pointer offsets,
+                                // which are not advanced, rather than leaving a stale offset (see
+                                // add_to_reg()).
+                                let values = dom.state.values.inner_mut();
+                                for (value, operand) in
+                                    [(dst.svalue, src.svalue), (dst.uvalue, src.uvalue)]
+                                {
+                                    values.apply_binop_var_var(
+                                        FiniteBinOp::Arith(ArithBinOp::SUB),
+                                        value,
+                                        value,
+                                        operand,
+                                        finite_width,
+                                        registry,
+                                    );
                                 }
+                                values.overflow_bounds_pair(
+                                    dst.svalue,
+                                    dst.uvalue,
+                                    finite_width,
+                                    registry,
+                                );
+                                dom.state.havoc_offsets(&bin.dst, registry);
                             } else {
                                 if let Some(dst_offset) =
                                     dom.state.get_type_offset_variable(&bin.dst, registry)
@@ -2309,6 +2686,7 @@ fn transform_bin(
                                     finite_width,
                                     registry,
                                 );
+                                dom.state.values.havoc(dst.svalue); // A pointer has no svalue.
                             }
                             if dom
                                 .state
@@ -2325,12 +2703,12 @@ fn transform_bin(
                                         registry,
                                     );
                                 } else {
-                                    dom.state.values.apply_binop_var_var(
-                                        FiniteBinOp::Arith(ArithBinOp::ADD),
-                                        dst.stack_numeric_size,
-                                        dst.stack_numeric_size,
-                                        src.svalue,
-                                        0,
+                                    advance_stack_numeric_size(
+                                        &mut dom.state,
+                                        &dom.stack,
+                                        &bin.dst,
+                                        LinearExpression::from(0i64)
+                                            - LinearExpression::from(src.svalue),
                                         registry,
                                     );
                                 }
@@ -2412,7 +2790,11 @@ fn transform_bin(
                 }
                 BinOp::LSH => {
                     if dom.state.types.is_in_group(&src_reg, TS_NUM, registry) {
-                        let src_interval = dom.state.values.eval_interval_var(src.uvalue, registry);
+                        let src_interval = dom
+                            .state
+                            .values
+                            .eval_interval_var(src.uvalue, registry)
+                            .truncate_to_unsigned(64);
                         if let Some(sn) = src_interval.singleton() {
                             let imm = sn.narrow_to_u64() & if bin.is64 { 63 } else { 31 };
                             if imm <= i32::MAX as u64 {
@@ -2449,7 +2831,11 @@ fn transform_bin(
                 }
                 BinOp::RSH => {
                     if dom.state.types.is_in_group(&src_reg, TS_NUM, registry) {
-                        let src_interval = dom.state.values.eval_interval_var(src.uvalue, registry);
+                        let src_interval = dom
+                            .state
+                            .values
+                            .eval_interval_var(src.uvalue, registry)
+                            .truncate_to_unsigned(64);
                         if let Some(sn) = src_interval.singleton() {
                             let imm = sn.narrow_to_u64() & if bin.is64 { 63 } else { 31 };
                             if imm <= i32::MAX as u64 {
@@ -2496,7 +2882,15 @@ fn transform_bin(
                     // still zero-extend its 32-bit result into the upper half,
                     // and returning here would skip the truncation applied at
                     // the end of this function.
-                    if bin.is64 && dst.svalue == src.svalue {
+                    // Only for a proven number: svalue is the kind variable of T_NUM, so for a
+                    // register that may also be a pointer it bounds the numeric alternative alone
+                    // and says nothing about the pointer, which sign extension does not preserve.
+                    // The MOVSX that models a sign-extending load (see transform_mem) arrives here
+                    // with no number TypeConstraint on it.
+                    if bin.is64
+                        && dst.svalue == src.svalue
+                        && dom.state.types.is_in_group(&src_reg, TS_NUM, registry)
+                    {
                         let dst_interval = dom.state.values.eval_interval_var(dst.svalue, registry);
                         let signed_range = Interval::signed_int(source_width);
                         if dst_interval.is_included_in(&signed_range) {

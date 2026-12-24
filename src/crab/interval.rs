@@ -611,7 +611,18 @@ impl Interval {
         if self.is_bottom() || x.is_bottom() {
             return Interval::bottom();
         }
-        if let Some(factor) = shift_to_power_of_two(x) {
+        // Number is a checked 128-bit integer, so only form bound * 2^k when it is
+        // known to fit: a shift count below 64 and bounds that are 64-bit machine
+        // values. Callers mask the count, but a stored bound need not be
+        // representable: zone closure can derive a finite one outside
+        // [i64::MIN, u64::MAX].
+        let is_machine_value = |bound: &Bound| {
+            bound.is_infinite() || bound.number().is_some_and(|n| n.fits_cast_to(64))
+        };
+        if let Some(factor) = shift_to_power_of_two(x, 64)
+            && is_machine_value(&self.lb)
+            && is_machine_value(&self.ub)
+        {
             return self.mul(&Interval::from_number(factor));
         }
         Interval::top()
@@ -637,7 +648,9 @@ impl Interval {
         if self.is_bottom() || x.is_bottom() {
             return Interval::bottom();
         }
-        if let Some(factor) = shift_to_power_of_two(x) {
+        // Some crazy linux drivers generate ashr instructions with huge shifts.
+        // The limit keeps the factor within the checked 128-bit Number.
+        if let Some(factor) = shift_to_power_of_two(x, 127) {
             return self.div(&Interval::from_number(factor));
         }
         Interval::top()
@@ -757,23 +770,14 @@ fn make_dividend_when_both_nonzero(dividend: &Interval, divisor: &Interval) -> I
     dividend.add(&Interval::from_i64(1)).sub(divisor)
 }
 
-/// Convert a singleton shift interval to 2^shift, or `None` if out of range.
-fn shift_to_power_of_two(x: &Interval) -> Option<Number> {
-    let shift = x.singleton()?;
-    let k = *shift;
-    if k < 0i64 {
+/// Convert a singleton shift interval to 2^shift, or `None` unless the shift is
+/// in `[0, limit)`.
+fn shift_to_power_of_two(x: &Interval, limit: u32) -> Option<Number> {
+    let k = x.singleton()?.to_u32()?;
+    if k >= limit {
         return None;
     }
-    if k > 128i64 {
-        return None;
-    }
-    let mut factor = Number::from(1i64);
-    let mut i = Number::from(0i64);
-    while k > i {
-        factor *= Number::from(2i64);
-        i += Number::from(1i64);
-    }
-    Some(factor)
+    Some(&Number::from(1i64) << k)
 }
 
 /// Split an interval around zero into [-∞, -1] and [1, +∞] halves.
@@ -1068,5 +1072,37 @@ mod tests {
             r2,
             Interval::new(Bound::Finite(Number::from(-8i64)), PLUS_INFINITY)
         );
+    }
+
+    /// Zone closure can derive a finite bound that is not a 64-bit machine value, and shifting one may
+    /// not fit a `Number`.
+    #[test]
+    fn shifts_give_up_on_operands_whose_product_does_not_fit() {
+        let finite = |n: i128| Bound::Finite(Number::from(n));
+        let (uint64_max, int64_min) = (i128::from(u64::MAX), i128::from(i64::MIN));
+        let by = Interval::from_i64;
+
+        // 64-bit machine values are shifted exactly, whatever the (masked) count.
+        let machine = Interval::new(finite(int64_min), finite(uint64_max));
+        let shifted = Interval::new(finite(int64_min << 63), finite(uint64_max << 63));
+        assert_eq!(machine.shl(&by(63)), shifted);
+        let below = Interval::new(Bound::MinusInfinity, finite(uint64_max));
+        let shifted = Interval::new(Bound::MinusInfinity, finite(uint64_max << 63));
+        assert_eq!(below.shl(&by(63)), shifted);
+
+        for (lb, ub) in [
+            (Bound::MinusInfinity, finite(uint64_max + 100)),
+            (finite(int64_min - 1), Bound::PlusInfinity),
+            (finite(uint64_max + 1), finite(uint64_max + 100)),
+        ] {
+            assert!(Interval::new(lb, ub).shl(&by(63)).is_top());
+        }
+
+        // 2^k itself must fit as well.
+        assert!(by(1).shl(&by(64)).is_top());
+        assert!(by(1).shl(&by(128)).is_top());
+        assert_eq!(by(1).ashr(&by(126)), by(0));
+        assert!(by(1).ashr(&by(127)).is_top());
+        assert!(by(1).ashr(&by(128)).is_top());
     }
 }

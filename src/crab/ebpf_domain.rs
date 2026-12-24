@@ -10,7 +10,8 @@
 //! with `ArrayDomain` (stack byte tracking) into a single domain.
 
 use crate::arith::extended_number::ExtendedNumber;
-use crate::arith::linear_constraint::{LinearConstraint, geq, leq, lt};
+use crate::arith::linear_constraint::{LinearConstraint, geq, leq};
+use crate::arith::linear_expression::LinearExpression;
 use crate::arith::number::Number;
 use crate::arith::variable::Variable;
 use crate::cfg::label::Label;
@@ -24,7 +25,7 @@ use crate::ir::program::Program;
 use crate::ir::syntax::Reg;
 use crate::platform::EbpfPlatform;
 use crate::spec::config::{EbpfRuntimeConfig, EbpfVerifierOptions};
-use crate::spec::type_descriptors::{EbpfMapDescriptor, ProgramInfo};
+use crate::spec::type_descriptors::{EbpfMapDescriptor, NO_INNER_MAP_FD, ProgramInfo};
 use crate::spec::vm_isa::*;
 
 // ============================================================================
@@ -175,8 +176,8 @@ impl EbpfDomain {
         res
     }
 
-    pub fn meet(&self, other: &EbpfDomain) -> EbpfDomain {
-        let state = self.state.meet(&other.state);
+    pub fn meet(&self, other: &EbpfDomain, registry: &mut VariableRegistry) -> EbpfDomain {
+        let state = self.state.meet(&other.state, registry);
         if state.is_bottom() {
             return EbpfDomain {
                 state,
@@ -212,15 +213,15 @@ impl EbpfDomain {
         };
         if to_constants {
             let limits = Self::calculate_constant_limits(ctx, registry);
-            res.meet(&limits)
+            res.meet(&limits, registry)
         } else {
             res
         }
     }
 
-    pub fn narrow(&self, other: &EbpfDomain) -> EbpfDomain {
+    pub fn narrow(&self, other: &EbpfDomain, registry: &mut VariableRegistry) -> EbpfDomain {
         EbpfDomain {
-            state: self.state.narrow(&other.state),
+            state: self.state.narrow(&other.state, registry),
             stack: self.stack.meet(&other.stack),
         }
     }
@@ -243,20 +244,19 @@ impl EbpfDomain {
 
     /// Get the range of possible map fd values for a register.
     /// Returns None if the range is too large or not finite.
-    fn get_map_fd_range(
+    pub(crate) fn get_map_fd_range(
         &self,
         map_fd_reg: &Reg,
+        ctx: &DomainContext,
         registry: &mut VariableRegistry,
     ) -> Option<(i32, i32)> {
         let r = reg_pack(map_fd_reg, registry);
         let map_fd_interval = self.state.values.eval_interval_var(r.map_fd, registry);
-        let lb = map_fd_interval.lb().number()?;
-        let ub = map_fd_interval.ub().number()?;
-        let start_fd = lb.to_i32()?;
-        let end_fd = ub.to_i32()?;
-        const MAX_RANGE: i64 = 32;
+        let start_fd = map_fd_interval.lb().number()?.to_i32()?;
+        let end_fd = map_fd_interval.ub().number()?.to_i32()?;
+        // The range holds finite_size() + 1 descriptors; resolve at most max_map_fd_range of them.
         let size = map_fd_interval.finite_size()?;
-        if size >= MAX_RANGE {
+        if size >= ctx.runtime().max_map_fd_range as i64 {
             return None;
         }
         Some((start_fd, end_fd))
@@ -269,7 +269,7 @@ impl EbpfDomain {
         ctx: &DomainContext,
         registry: &mut VariableRegistry,
     ) -> Option<u32> {
-        let (start_fd, end_fd) = self.get_map_fd_range(map_fd_reg, registry)?;
+        let (start_fd, end_fd) = self.get_map_fd_range(map_fd_reg, ctx, registry)?;
         let mut result_type: Option<u32> = None;
         for map_fd in start_fd..=end_fd {
             let map = ctx.platform.get_map_descriptor(map_fd)?;
@@ -289,10 +289,15 @@ impl EbpfDomain {
         ctx: &DomainContext,
         registry: &mut VariableRegistry,
     ) -> Option<u32> {
-        let (start_fd, end_fd) = self.get_map_fd_range(map_fd_reg, registry)?;
+        let (start_fd, end_fd) = self.get_map_fd_range(map_fd_reg, ctx, registry)?;
         let mut result: Option<u32> = None;
         for map_fd in start_fd..=end_fd {
             let map = ctx.platform.get_map_descriptor(map_fd)?;
+            if map.inner_map_fd == NO_INNER_MAP_FD {
+                // Nothing says which maps this one holds, so nothing is known about the map a
+                // lookup yields.
+                return None;
+            }
             let inner = map.inner_map_fd as u32;
             match result {
                 None => result = Some(inner),
@@ -311,7 +316,7 @@ impl EbpfDomain {
         registry: &mut VariableRegistry,
         field: impl Fn(&EbpfMapDescriptor) -> i64,
     ) -> Interval {
-        let Some((start_fd, end_fd)) = self.get_map_fd_range(map_fd_reg, registry) else {
+        let Some((start_fd, end_fd)) = self.get_map_fd_range(map_fd_reg, ctx, registry) else {
             return Interval::top();
         };
         let mut result = Interval::bottom();
@@ -355,17 +360,30 @@ impl EbpfDomain {
         self.get_map_field_range(map_fd_reg, ctx, registry, |m| m.max_entries as i64)
     }
 
+    /// The hull of the `EbpfMapAccess` values of the maps the register may refer to.
+    pub fn get_map_program_access(
+        &self,
+        map_fd_reg: &Reg,
+        ctx: &DomainContext,
+        registry: &mut VariableRegistry,
+    ) -> Interval {
+        self.get_map_field_range(map_fd_reg, ctx, registry, |m| m.program_access as i64)
+    }
+
     // ========================================================================
     // Domain queries
     // ========================================================================
 
+    /// Upper bound on the sum of the loop counter variables in this domain.
     pub fn get_loop_count_upper_bound(&self, registry: &mut VariableRegistry) -> ExtendedNumber {
         let mut ub = ExtendedNumber::Finite(Number::from(0));
+        if self.is_bottom() {
+            return ub;
+        }
+        // Each loop head has its own counter, and a counter is never reset: the iterations
+        // add up.
         for counter in registry.get_loop_counters() {
-            let counter_ub = *self.state.values.eval_interval_var(counter, registry).ub();
-            if counter_ub > ub {
-                ub = counter_ub;
-            }
+            ub += *self.state.values.eval_interval_var(counter, registry).ub();
         }
         ub
     }
@@ -389,7 +407,11 @@ impl EbpfDomain {
             .state
             .values
             .eval_interval_var(pack.stack_offset, registry);
-        interval.singleton().map(|n| n.narrow_to_i64())
+        // Pointer arithmetic does not wrap stack_offset and deps are collected before the
+        // access is bounds-checked, so the singleton may exceed any machine integer. Any
+        // offset that can pass valid_access fits in 32 bits; report nothing otherwise so
+        // callers can rebase it with i64 arithmetic.
+        interval.singleton()?.to_i32().map(i64::from)
     }
 
     pub fn to_set(&self, registry: &VariableRegistry) -> StringInvariant {
@@ -510,15 +532,10 @@ impl EbpfDomain {
     pub fn initialize_packet(&mut self, ctx: &DomainContext, registry: &mut VariableRegistry) {
         self.havoc(registry.packet_size());
         self.havoc(registry.meta_offset());
+        self.havoc(registry.data_meta_offset());
 
+        // No upper bound: max_packet_size does not bound the packet (see do_load_ctx).
         self.add_value_constraint(&geq(registry.packet_size().into(), 0i64.into()), registry);
-        self.add_value_constraint(
-            &lt(
-                registry.packet_size().into(),
-                (ctx.runtime().max_packet_size as i64).into(),
-            ),
-            registry,
-        );
 
         let desc = ctx
             .program_info
@@ -529,6 +546,19 @@ impl EbpfDomain {
             self.add_value_constraint(&leq(registry.meta_offset().into(), 0i64.into()), registry);
             self.add_value_constraint(
                 &geq(registry.meta_offset().into(), (-4098i64).into()),
+                registry,
+            );
+            // Linux sets xdp_md.data_meta to data + 1 on a driver without XDP metadata
+            // support, so the field holds either the start of the metadata or one byte past
+            // data.
+            let (meta_offset, data_meta_offset) =
+                (registry.meta_offset(), registry.data_meta_offset());
+            self.add_value_constraint(&leq(meta_offset.into(), data_meta_offset.into()), registry);
+            self.add_value_constraint(
+                &leq(
+                    data_meta_offset.into(),
+                    LinearExpression::from(meta_offset).plus_constant(&Number::from(1)),
+                ),
                 registry,
             );
         } else {
@@ -564,7 +594,16 @@ impl EbpfDomain {
 
         if init_r1 {
             let r1 = reg_pack(&R1_ARG, registry);
-            inv.add_value_constraint(&leq(1i64.into(), r1.uvalue.into()), registry);
+            // The context pointer may be null. Linux starts syscall and raw tracepoint
+            // programs with r1 == 0 when BPF_PROG_RUN is given no context, so the entry state
+            // must admit 0: with a positive lower bound, the r1 == 0 edge of a null test of the
+            // context would be bottom and nothing behind it would be checked.
+            // Context accesses are checked through ctx_offset, not uvalue, so they stay accepted
+            // on that edge. That relies on a runtime contract, not on this state: a runtime
+            // starts a program without a context only if the program accesses none of it (Linux
+            // refuses the run unless ctx_size_in >= max_ctx_offset). See the T_CTX case of
+            // ValidAccess.
+            inv.add_value_constraint(&leq(0i64.into(), r1.uvalue.into()), registry);
             inv.add_value_constraint(
                 &leq(r1.uvalue.into(), ctx.runtime().ptr_max().into()),
                 registry,

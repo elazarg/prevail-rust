@@ -21,18 +21,22 @@ pub enum DataKind {
     SharedOffsets,
     StackOffsets,
     SharedRegionSizes,
+    /// What the program may do with the region, as an `EbpfMapAccess` value.
+    SharedAccesses,
     StackNumericSizes,
     SocketOffsets,
     BtfIdOffsets,
     AllocMemOffsets,
     AllocMemSizes,
+    /// The label of the function a `T_FUNC` register points to.
+    FuncOffsets,
 }
 
 pub const KIND_MIN: DataKind = DataKind::Types;
 pub const KIND_VALUE_MIN: DataKind = DataKind::Svalues;
-pub const KIND_MAX: DataKind = DataKind::AllocMemSizes;
+pub const KIND_MAX: DataKind = DataKind::FuncOffsets;
 
-const ALL_KINDS: [DataKind; 15] = [
+const ALL_KINDS: [DataKind; 17] = [
     DataKind::Types,
     DataKind::Svalues,
     DataKind::Uvalues,
@@ -43,11 +47,13 @@ const ALL_KINDS: [DataKind; 15] = [
     DataKind::SharedOffsets,
     DataKind::StackOffsets,
     DataKind::SharedRegionSizes,
+    DataKind::SharedAccesses,
     DataKind::StackNumericSizes,
     DataKind::SocketOffsets,
     DataKind::BtfIdOffsets,
     DataKind::AllocMemOffsets,
     DataKind::AllocMemSizes,
+    DataKind::FuncOffsets,
 ];
 
 /// Returns the string name used in variable names for the given kind.
@@ -63,11 +69,13 @@ pub fn name_of(kind: DataKind) -> &'static str {
         DataKind::SharedOffsets => "shared_offset",
         DataKind::StackOffsets => "stack_offset",
         DataKind::SharedRegionSizes => "shared_region_size",
+        DataKind::SharedAccesses => "shared_access",
         DataKind::StackNumericSizes => "stack_numeric_size",
         DataKind::SocketOffsets => "socket_offset",
         DataKind::BtfIdOffsets => "btf_id_offset",
         DataKind::AllocMemOffsets => "alloc_mem_offset",
         DataKind::AllocMemSizes => "alloc_mem_size",
+        DataKind::FuncOffsets => "func_offset",
     }
 }
 
@@ -84,11 +92,13 @@ pub fn regkind(s: &str) -> Option<DataKind> {
         "shared_offset" => Some(DataKind::SharedOffsets),
         "stack_offset" => Some(DataKind::StackOffsets),
         "shared_region_size" => Some(DataKind::SharedRegionSizes),
+        "shared_access" => Some(DataKind::SharedAccesses),
         "stack_numeric_size" => Some(DataKind::StackNumericSizes),
         "socket_offset" => Some(DataKind::SocketOffsets),
         "btf_id_offset" => Some(DataKind::BtfIdOffsets),
         "alloc_mem_offset" => Some(DataKind::AllocMemOffsets),
         "alloc_mem_size" => Some(DataKind::AllocMemSizes),
+        "func_offset" => Some(DataKind::FuncOffsets),
         _ => None,
     }
 }
@@ -409,8 +419,13 @@ pub enum TypeGroup {
     MapFdPrograms,
     Mem,
     MemOrNum,
+    /// stack | shared: memory that stays valid when the packet is reallocated.
+    StackOrShared,
+    StackOrSharedOrNum,
     /// Types whose direct load/store access is modeled.
     Dereferenceable,
+    /// mem | alloc_mem: dereferenceable memory that no runtime lowers (unlike ctx).
+    PlainMem,
     /// Region pointers with modeled arithmetic (ctx | packet | stack | shared).
     Pointer,
     PtrOrNum,
@@ -460,7 +475,10 @@ impl TypeGroup {
             TypeGroup::StackOrNum => TypeSet::of(&[TNum, TStack]),
             TypeGroup::Mem => TS_MEM,
             TypeGroup::MemOrNum => TS_MEM.union(TS_NUM),
+            TypeGroup::StackOrShared => TypeSet::of(&[TStack, TShared]),
+            TypeGroup::StackOrSharedOrNum => TypeSet::of(&[TNum, TStack, TShared]),
             TypeGroup::Dereferenceable => TS_DEREFERENCEABLE,
+            TypeGroup::PlainMem => TS_MEM.union(TypeSet::singleton(TAllocMem)),
             TypeGroup::Pointer => TS_POINTER,
             TypeGroup::PtrOrNum => TS_POINTER.union(TS_NUM),
             TypeGroup::StackOrPacket => TypeSet::of(&[TStack, TPacket]),
@@ -492,6 +510,15 @@ impl fmt::Display for TypeGroup {
                 f,
                 "{}",
                 typeset_to_string(&[TNum, TStack, TPacket, TShared])
+            ),
+            TypeGroup::StackOrShared => write!(f, "{}", typeset_to_string(&[TStack, TShared])),
+            TypeGroup::StackOrSharedOrNum => {
+                write!(f, "{}", typeset_to_string(&[TNum, TStack, TShared]))
+            }
+            TypeGroup::PlainMem => write!(
+                f,
+                "{}",
+                typeset_to_string(&[TStack, TPacket, TShared, TAllocMem])
             ),
             TypeGroup::Dereferenceable => write!(
                 f,
@@ -541,6 +568,8 @@ mod tests {
         assert_eq!(name_of(DataKind::BtfIdOffsets), "btf_id_offset");
         assert_eq!(name_of(DataKind::AllocMemOffsets), "alloc_mem_offset");
         assert_eq!(name_of(DataKind::AllocMemSizes), "alloc_mem_size");
+        assert_eq!(name_of(DataKind::SharedAccesses), "shared_access");
+        assert_eq!(name_of(DataKind::FuncOffsets), "func_offset");
     }
 
     #[test]
@@ -560,15 +589,15 @@ mod tests {
     #[test]
     fn test_iterate_kinds_full_range() {
         let all = iterate_kinds(KIND_MIN, KIND_MAX);
-        assert_eq!(all.len(), 15);
+        assert_eq!(all.len(), 17);
         assert_eq!(all[0], DataKind::Types);
-        assert_eq!(all[14], DataKind::AllocMemSizes);
+        assert_eq!(all[16], DataKind::FuncOffsets);
     }
 
     #[test]
     fn test_iterate_kinds_value_range() {
         let values = iterate_kinds(KIND_VALUE_MIN, KIND_MAX);
-        assert_eq!(values.len(), 14);
+        assert_eq!(values.len(), 16);
         assert_eq!(values[0], DataKind::Svalues);
     }
 

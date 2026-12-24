@@ -545,7 +545,10 @@ impl ZoneDomain {
         let lb_w: Option<Weight> = value_interval.lb().number().map(|n| Weight::from(-*n));
         let ub_w: Option<Weight> = value_interval.ub().number().map(|n| Weight::from(*n));
 
-        if value_interval.is_singleton() {
+        // set() drops the upper bound of a min-only variable. For those assignments
+        // keep the relations to the operands, even when they determine the result
+        // exactly.
+        if value_interval.is_singleton() && (e.is_constant() || !registry.is_min_only(lhs)) {
             self.set(lhs, &value_interval, registry);
             self.normalize();
             return;
@@ -659,6 +662,14 @@ impl ZoneDomain {
             }
             ConstraintKind::NotZero => {
                 let e = cst.expression();
+                // The edges can force x - y + k to zero even when neither operand has a
+                // finite bound.
+                if self
+                    .eval_difference_expr(e, registry)
+                    .is_some_and(|difference| difference == Interval::from_i64(0))
+                {
+                    return false;
+                }
                 for (variable, coefficient) in e.variable_terms() {
                     let i = self
                         .compute_residual(e, *variable, registry)
@@ -674,7 +685,56 @@ impl ZoneDomain {
         true
     }
 
+    /// The interval of `x - y`, from the edges between them as well as from their
+    /// own intervals.
+    fn eval_difference(&self, x: Variable, y: Variable, registry: &VariableRegistry) -> Interval {
+        let independent = self
+            .get_interval(x, registry)
+            .sub(&self.get_interval(y, registry));
+        let (Some(vx), Some(vy)) = (self.get_vertid(x), self.get_vertid(y)) else {
+            return independent;
+        };
+
+        // An edge y -> x with weight w proves x - y <= w. The reverse edge gives a lower
+        // bound. Either edge may be absent in the split DBM, so retain the bounds from the
+        // individual intervals too. For min-only sizes, stored relations must hold for the
+        // size itself even though get_ub masks its constant upper bound (see
+        // VariableRegistry::is_min_only and advance_stack_numeric_size in the transformer).
+        let graph = self.core.graph();
+        let lb = graph
+            .lookup(vx, vy)
+            .map_or(MINUS_INFINITY, |w| Bound::Finite(-w));
+        let ub = graph
+            .lookup(vy, vx)
+            .map_or(PLUS_INFINITY, |w| Bound::Finite(*w));
+        independent.meet(&Interval::new(lb, ub))
+    }
+
+    /// `eval_difference` for an expression of the form `x - y + k`; `None` for any
+    /// other form.
+    fn eval_difference_expr(
+        &self,
+        e: &LinearExpression,
+        registry: &VariableRegistry,
+    ) -> Option<Interval> {
+        let mut terms = e.variable_terms().iter();
+        let (Some((x, a)), Some((y, b)), None) = (terms.next(), terms.next(), terms.next()) else {
+            return None;
+        };
+        let difference = if *a == 1i64 && *b == -1i64 {
+            self.eval_difference(*x, *y, registry)
+        } else if *a == -1i64 && *b == 1i64 {
+            self.eval_difference(*y, *x, registry)
+        } else {
+            return None;
+        };
+        Some(difference.add(&Interval::from_number(*e.constant_term())))
+    }
+
     pub fn eval_interval(&self, e: &LinearExpression, registry: &VariableRegistry) -> Interval {
+        if let Some(difference) = self.eval_difference_expr(e, registry) {
+            return difference;
+        }
         let mut r = Interval::from_number(*e.constant_term());
         for (variable, coefficient) in e.variable_terms() {
             r += &(&Interval::from_number(*coefficient) * &self.get_interval(*variable, registry));
@@ -817,8 +877,13 @@ impl ZoneDomain {
 
         let g = self.core.graph();
 
-        // Step 1: Build equivalence classes (weight-0 edges) and collect
-        // difference constraints (non-zero edges).
+        // A shared_access is shown only by its interval, and only where it is not
+        // read-write (0): it relates only to other registers' shared_access, and
+        // read-write is what an invariant that does not mention it means.
+        let is_shared_access = |v: Variable| registry.is_shared_access(v);
+
+        // Step 1: Build equivalence classes (weight-0 edges in both directions) and
+        // collect difference constraints (every other edge).
         let mut equivalence_classes: BTreeMap<Variable, Variable> = BTreeMap::new();
         let mut diff_csts: BTreeSet<(Variable, Variable, Weight)> = BTreeSet::new();
 
@@ -829,6 +894,9 @@ impl ZoneDomain {
             let Some(vs) = self.rev_map.get(s as usize).and_then(|v| *v) else {
                 continue;
             };
+            if is_shared_access(vs) {
+                continue;
+            }
             let mut least = vs;
             for d in g.succs(s) {
                 if d == 0 {
@@ -837,8 +905,15 @@ impl ZoneDomain {
                 let Some(vd) = self.rev_map.get(d as usize).and_then(|v| *v) else {
                     continue;
                 };
+                if is_shared_access(vd) {
+                    continue;
+                }
                 let w = g.edge_val(s, d);
-                if w == 0i64 {
+                // This edge alone says vd - vs <= w, so for w == 0 it says vd <= vs. It takes
+                // the opposite edge as well to make the two equal, and only then may one of
+                // them stand for both: the other one's interval and differences are not shown.
+                let opposite_is_zero = g.lookup(d, s).is_some_and(|opposite| *opposite == 0i64);
+                if w == 0i64 && opposite_is_zero {
                     if registry.printing_order(vd, least) == std::cmp::Ordering::Less {
                         least = vd;
                     }
@@ -909,7 +984,8 @@ impl ZoneDomain {
             let Some(var) = self.rev_map.get(vert as usize).and_then(|v| *v) else {
                 continue;
             };
-            if !representatives.contains(&var) {
+            let shown_by_interval_only = is_shared_access(var);
+            if !shown_by_interval_only && !representatives.contains(&var) {
                 continue;
             }
             let has_lb = g.elem(vert, 0);
@@ -929,6 +1005,9 @@ impl ZoneDomain {
             };
             let v_out = Interval::new(lb_bound, ub_bound);
             assert!(!v_out.is_bottom());
+            if shown_by_interval_only && v_out == Interval::from_i64(0) {
+                continue;
+            }
 
             let name = registry.name(var);
 
@@ -1083,7 +1162,7 @@ impl fmt::Display for ZoneDomain {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arith::linear_constraint::gt;
+    use crate::arith::linear_constraint::{eq, expr_neq, geq, gt, leq, lt};
     use crate::crab::interval::Interval;
     use crate::crab::type_encoding::DataKind;
 
@@ -1154,5 +1233,216 @@ mod tests {
             rendered.contains(&expected),
             "missing tightened edge {expected} in {rendered}"
         );
+    }
+
+    fn svalue(reg: &mut VariableRegistry, i: i32) -> Variable {
+        reg.reg(DataKind::Svalues, i)
+    }
+
+    fn diff(a: Variable, b: Variable) -> LinearExpression {
+        LinearExpression::from(a).subtract_variable(b)
+    }
+
+    fn num(n: i64) -> LinearExpression {
+        LinearExpression::from(n)
+    }
+
+    #[test]
+    fn differences_combine_relational_and_individual_bounds() {
+        let mut reg = VariableRegistry::new();
+        let mut zone = ZoneDomain::new();
+        let (x, y) = (svalue(&mut reg, 0), svalue(&mut reg, 1));
+        zone.set(x, &Interval::from_i64_pair(10, 20), &reg);
+        assert!(zone.eval_interval(&diff(x, y), &reg).is_top());
+        zone.set(y, &Interval::from_i64_pair(10, 20), &reg);
+        assert_eq!(
+            zone.eval_interval(&diff(x, y), &reg),
+            Interval::from_i64_pair(-10, 10)
+        );
+
+        assert!(zone.add_constraint(&leq(diff(x, y), num(3)), &reg));
+        let five = Number::from(5i64);
+        let two_x = LinearExpression::from(x).multiply(&Number::from(2i64));
+        let two_y = LinearExpression::from(y).multiply(&Number::from(2i64));
+        for (expression, lb, ub) in [
+            (diff(x, y).plus_constant(&five), -5, 8),
+            (diff(y, x).plus_constant(&five), 2, 15),
+            (LinearExpression::from(x).plus(&y.into()), 20, 40),
+            (two_x.subtract_variable(y), 0, 30),
+            (LinearExpression::from(x).subtract(&two_y), -30, 0),
+        ] {
+            assert_eq!(
+                zone.eval_interval(&expression, &reg),
+                Interval::from_i64_pair(lb, ub)
+            );
+        }
+    }
+
+    #[test]
+    fn advancing_a_stack_pointer_keeps_the_relation_to_its_saved_numeric_size() {
+        let mut reg = VariableRegistry::new();
+        let mut zone = ZoneDomain::new();
+        let advance = svalue(&mut reg, 0);
+        let size = reg.reg(DataKind::StackNumericSizes, 1);
+        let saved_size = reg.reg(DataKind::StackNumericSizes, 2);
+        zone.set(advance, &Interval::from_i64_pair(10, 20), &reg);
+        let four = Number::from(4i64);
+        zone.assign(
+            size,
+            &LinearExpression::from(advance).plus_constant(&four),
+            &reg,
+        );
+        zone.assign_variable(saved_size, size, &reg);
+
+        let remaining = diff(size, advance);
+        assert_eq!(zone.eval_interval(&remaining, &reg), Interval::from_i64(4));
+        zone.assign(size, &remaining, &reg);
+        assert_eq!(
+            zone.eval_interval_var(size, &reg),
+            Interval::new(Bound::Finite(four), Bound::PlusInfinity)
+        );
+        assert_eq!(
+            zone.eval_interval(&diff(size, saved_size), &reg),
+            Interval::from_i64_pair(-20, -10)
+        );
+    }
+
+    #[test]
+    fn a_disequality_excludes_only_the_difference_it_names() {
+        let mut reg = VariableRegistry::new();
+        let mut zone = ZoneDomain::new();
+        let (x, y) = (svalue(&mut reg, 0), svalue(&mut reg, 1));
+        assert!(zone.add_constraint(&leq(diff(x, y), num(4)), &reg));
+        assert!(zone.intersect(&expr_neq(diff(x, y), num(4)), &reg));
+        assert!(zone.add_constraint(&geq(diff(x, y), num(4)), &reg));
+        assert!(zone.intersect(&expr_neq(diff(x, y), num(0)), &reg));
+        assert!(!zone.add_constraint(&expr_neq(diff(x, y), num(4)), &reg));
+    }
+
+    /// An invariant is read by people, and compared by the YAML tests, in its printed form only. So
+    /// that form must neither state more than the domain holds nor leave out a relation that it holds.
+    #[test]
+    fn a_bound_of_zero_on_a_difference_is_printed_as_an_inequality() {
+        let mut reg = VariableRegistry::new();
+        let (x, y) = (svalue(&mut reg, 0), svalue(&mut reg, 1));
+        let printed = |constraints: &[LinearConstraint]| {
+            let mut zone = ZoneDomain::new();
+            zone.set(x, &Interval::from_i64_pair(0, 100), &reg);
+            zone.set(y, &Interval::from_i64_pair(0, 100), &reg);
+            for constraint in constraints {
+                assert!(zone.add_constraint(constraint, &reg));
+            }
+            zone.to_set(&reg)
+        };
+        let expected = |relations: &[&str]| {
+            StringInvariant::from_set(relations.iter().map(ToString::to_string).collect())
+        };
+        let (rx, ry) = ("r0.svalue=[0, 100]", "r1.svalue=[0, 100]");
+        let x_leq_y = || leq(x.into(), y.into());
+        let y_leq_x = || leq(y.into(), x.into());
+        // Which of the two names is printed first must not matter.
+        assert_eq!(
+            printed(&[x_leq_y()]),
+            expected(&[rx, ry, "r0.svalue-r1.svalue<=0"])
+        );
+        assert_eq!(
+            printed(&[y_leq_x()]),
+            expected(&[rx, ry, "r1.svalue-r0.svalue<=0"])
+        );
+        assert_eq!(
+            printed(&[x_leq_y(), leq(diff(y, x), num(3))]),
+            expected(&[rx, ry, "r0.svalue-r1.svalue<=0", "r1.svalue-r0.svalue<=3"])
+        );
+        assert_eq!(
+            printed(&[x_leq_y(), y_leq_x()]),
+            expected(&[rx, "r1.svalue=r0.svalue"])
+        );
+    }
+
+    /// Enough rounds to overflow 128 bits by doubling, from 2^64 or from -1.
+    const ROUNDS: usize = 140;
+
+    fn cells(reg: &mut VariableRegistry) -> Vec<Variable> {
+        (0..12i64)
+            .map(|i| reg.cell_var(DataKind::Uvalues, &Number::from(8 * i), &Number::from(8i64)))
+            .collect()
+    }
+
+    /// `high` and `low` become copies of a pair of values, or else are only known to be ordered.
+    fn ordered_or_copy_of(
+        dom: &mut ZoneDomain,
+        [high, low]: [Variable; 2],
+        [high_value, low_value]: [LinearExpression; 2],
+        reg: &VariableRegistry,
+    ) {
+        dom.havoc(high);
+        dom.havoc(low);
+        let mut ordered = dom.clone();
+        assert!(ordered.add_constraint(&leq(diff(high, low), num(0)), reg));
+        dom.assign(high, &high_value, reg);
+        dom.assign(low, &low_value, reg);
+        *dom = dom.join(&ordered);
+    }
+
+    /// Each round stands for a few instructions of a loop-free program.
+    #[test]
+    fn a_bound_and_the_relation_derived_from_it_do_not_double_each_round() {
+        let mut reg = VariableRegistry::new();
+        let v = cells(&mut reg);
+        let mut dom = ZoneDomain::new();
+        let limit = LinearExpression::from(Number::from(u64::MAX));
+        assert!(dom.add_constraint(&leq(v[0].into(), limit), &reg));
+        for _ in 0..ROUNDS {
+            // v1 - v2 <= bound of v0, and v2 <= bound, so v1 <= 2 * bound.
+            ordered_or_copy_of(&mut dom, [v[1], v[2]], [v[0].into(), num(0)], &reg);
+            assert!(dom.add_constraint(&leq(diff(v[2], v[0]), num(0)), &reg));
+            dom.assign_variable(v[0], v[1], &reg);
+        }
+    }
+
+    #[test]
+    fn two_copies_of_a_relation_do_not_double_each_round() {
+        let mut reg = VariableRegistry::new();
+        let v = cells(&mut reg);
+        let mut dom = ZoneDomain::new();
+        let limit = LinearExpression::from(Number::from(u64::MAX));
+        assert!(dom.add_constraint(&leq(diff(v[0], v[1]), limit), &reg));
+        for _ in 0..ROUNDS {
+            // v2 - v3 <= w and v4 - v5 <= w, and v3 = v4, so v2 - v5 <= 2 * w.
+            let pair = || [v[0].into(), v[1].into()];
+            ordered_or_copy_of(&mut dom, [v[2], v[3]], pair(), &reg);
+            ordered_or_copy_of(&mut dom, [v[4], v[5]], pair(), &reg);
+            assert!(dom.add_constraint(&eq(v[3], v[4]), &reg));
+            dom.assign_variable(v[0], v[2], &reg);
+            dom.assign_variable(v[1], v[5], &reg);
+        }
+    }
+
+    #[test]
+    fn negative_relations_do_not_double_each_round() {
+        let mut reg = VariableRegistry::new();
+        let v = cells(&mut reg);
+        let mut dom = ZoneDomain::new();
+        // Two pairs (low, high) without bounds: (0, 1) and (2, 3).
+        assert!(dom.add_constraint(&lt(diff(v[0], v[1]), num(0)), &reg));
+        assert!(dom.add_constraint(&lt(diff(v[2], v[3]), num(0)), &reg));
+        for _ in 0..ROUNDS {
+            // Four pairs, each a copy of either old pair: the join keeps low - high <= -w, no more.
+            for low in (4..12).step_by(2) {
+                let mut other = dom.clone();
+                dom.assign_variable(v[low], v[0], &reg);
+                dom.assign_variable(v[low + 1], v[1], &reg);
+                other.assign_variable(v[low], v[2], &reg);
+                other.assign_variable(v[low + 1], v[3], &reg);
+                dom = dom.join(&other);
+            }
+            assert!(dom.add_constraint(&eq(v[5], v[6]), &reg)); // v4 - v7 <= -2 * w
+            assert!(dom.add_constraint(&eq(v[9], v[10]), &reg)); // v8 - v11 <= -2 * w
+            for (to, from) in [(0, 4), (1, 7), (2, 8), (3, 11)] {
+                dom.assign_variable(v[to], v[from], &reg);
+            }
+        }
+        assert!(dom.entail(&lt(diff(v[0], v[1]), num(0)), &reg));
+        assert!(dom.entail(&lt(diff(v[2], v[3]), num(0)), &reg));
     }
 }

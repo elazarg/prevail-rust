@@ -45,6 +45,7 @@ impl KfuncPrototypeEntry {
                 might_sleep: false,
                 zero_args_mask: 0,
                 allowed_map_types: 0,
+                modifies_map: false,
             },
             flags: KFUNC_FLAG_NONE,
             required_program_type: "",
@@ -134,11 +135,15 @@ const KFUNC_PROTOTYPES: [KfuncPrototypeEntry; 13] = [
     KfuncPrototypeEntry::new(1008, "kfunc_test_release_flag", EbpfReturnType::Integer)
         .with_flags(KFUNC_FLAG_RELEASE),
     // bpf_cpumask_create/bpf_cpumask_release form an acquire/release pair.
-    // Acquire without enforced release — verifier does not yet track release obligations (see ID 1010).
-    KfuncPrototypeEntry::new(1009, "bpf_cpumask_create", EbpfReturnType::Integer)
+    // Acquire without enforced release — verifier does not yet track release obligations.
+    KfuncPrototypeEntry::new(1009, "bpf_cpumask_create", EbpfReturnType::PtrToBtfIdOrNull)
         .with_flags(KFUNC_FLAG_ACQUIRE),
-    // release semantics not yet enforced by verifier
-    KfuncPrototypeEntry::new(1010, "bpf_cpumask_release", EbpfReturnType::Integer),
+    // Release drops the reference passed in r1 and may free it. Declaring the argument and
+    // the KF_RELEASE flag makes make_kfunc_call_result reject the call until lifecycle tracking
+    // exists; an untyped, unflagged entry would accept any value in r1.
+    KfuncPrototypeEntry::new(1010, "bpf_cpumask_release", EbpfReturnType::Integer)
+        .with_args(&[EbpfArgumentType::PtrToBtfId])
+        .with_flags(KFUNC_FLAG_RELEASE),
 ];
 
 /// Strict ordering on the (btf_id, module) pair. Same btf_id is allowed
@@ -259,6 +264,12 @@ pub fn make_kfunc_call_result(
             ArgOutcome::Unavailable => {
                 return Err(format!(
                     "kfunc argument type is unsupported on this platform: {}",
+                    proto.name
+                ));
+            }
+            ArgOutcome::Callback => {
+                return Err(format!(
+                    "kfunc takes a callback, and callback bodies are not analyzed: {}",
                     proto.name
                 ));
             }

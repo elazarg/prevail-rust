@@ -25,6 +25,7 @@ use std::rc::{Rc, Weak};
 
 use super::graph::Cfg;
 use super::label::Label;
+use crate::spec::config::RuntimeInputError;
 
 /// A component in the WTO: either a single vertex or a cycle.
 pub enum CycleOrLabel {
@@ -176,8 +177,17 @@ pub struct Wto {
 
 impl Wto {
     /// Build a WTO from a control-flow graph.
-    pub fn new(cfg: &Cfg) -> Self {
-        WtoBuilder::build(cfg)
+    ///
+    /// Consumers that follow the nesting structurally use one native stack frame
+    /// (or more) per level: the fixpoint iterator, `Display`, and the drop of the
+    /// `Rc` chain itself. Bounding the depth where cycles are created
+    /// (`EbpfRuntimeConfig::max_loop_nesting_depth`, at most
+    /// `EbpfRuntimeConfig::MAX_LOOP_NESTING_DEPTH_LIMIT`) keeps a crafted CFG from
+    /// overflowing the stack in any of them.
+    ///
+    /// Fails if the cycles of `cfg` nest deeper than `max_nesting_depth`.
+    pub fn new(cfg: &Cfg, max_nesting_depth: i32) -> Result<Self, RuntimeInputError> {
+        WtoBuilder::build(cfg, max_nesting_depth)
     }
 
     /// Iterate over top-level components in forward order.
@@ -298,6 +308,7 @@ struct VisitTask {
 }
 
 struct WtoBuilder {
+    max_nesting_depth: i32,
     vertex_data: HashMap<Label, WtoVertexData>,
     num: i32,
     stack: Vec<Label>,
@@ -310,13 +321,14 @@ struct WtoBuilder {
 }
 
 impl WtoBuilder {
-    fn build(cfg: &Cfg) -> Wto {
+    fn build(cfg: &Cfg, max_nesting_depth: i32) -> Result<Wto, RuntimeInputError> {
         let mut vertex_data = HashMap::new();
         for label in cfg.labels() {
             vertex_data.insert(label.clone(), WtoVertexData::new());
         }
 
         let mut builder = WtoBuilder {
+            max_nesting_depth,
             vertex_data,
             num: 0,
             stack: Vec::new(),
@@ -351,7 +363,7 @@ impl WtoBuilder {
                         &task.vertex,
                         task.target_cycle,
                         task.containing_cycle,
-                    );
+                    )?;
                 }
                 VisitTaskType::ContinueVisit => {
                     builder.continue_visit(&task.vertex, task.target_cycle, task.containing_cycle);
@@ -360,7 +372,7 @@ impl WtoBuilder {
         }
 
         // Convert builder representation to final Rc-based structure.
-        builder.finalize()
+        Ok(builder.finalize())
     }
 
     fn get_partition_mut(&mut self, target_cycle: Option<usize>) -> &mut Vec<BuilderComponent> {
@@ -423,7 +435,7 @@ impl WtoBuilder {
         vertex: &Label,
         target_cycle: Option<usize>,
         containing_cycle: Option<usize>,
-    ) {
+    ) -> Result<(), RuntimeInputError> {
         let vertex_dfn = self.vertex_data[vertex].dfn;
         let mut head_dfn = vertex_dfn;
         let mut is_loop = false;
@@ -445,6 +457,21 @@ impl WtoBuilder {
             let mut element = self.stack.pop().unwrap();
 
             if is_loop {
+                // Cycles are created outermost first, so the walk is itself bounded
+                // by the limit.
+                let mut nesting_depth = 1;
+                let mut outer = containing_cycle;
+                while let Some(idx) = outer {
+                    nesting_depth += 1;
+                    outer = self.cycles[idx].parent_cycle_idx;
+                }
+                if nesting_depth > self.max_nesting_depth {
+                    return Err(RuntimeInputError::new(format!(
+                        "loop nesting depth exceeds {} (max_loop_nesting_depth) (at {vertex})",
+                        self.max_nesting_depth
+                    )));
+                }
+
                 while element != *vertex {
                     self.vertex_data.get_mut(&element).unwrap().dfn = 0;
                     self.vertex_data.get_mut(&element).unwrap().head_dfn = 0;
@@ -475,7 +502,7 @@ impl WtoBuilder {
                     Some(cycle_idx),
                     Some(cycle_idx),
                 );
-                return;
+                return Ok(());
             }
 
             // Not a loop head: insert as a plain vertex.
@@ -487,6 +514,7 @@ impl WtoBuilder {
         }
 
         self.vertex_data.get_mut(vertex).unwrap().head_dfn = head_dfn;
+        Ok(())
     }
 
     fn continue_visit(
@@ -600,14 +628,23 @@ impl WtoBuilder {
 mod tests {
     use super::*;
     use crate::cfg::graph::cfg_from_adjacency_list;
+    use crate::spec::config::EbpfRuntimeConfig;
 
     fn l(n: i32) -> Label {
         Label::new(n)
     }
 
+    fn build_wto(adjacency: &[(Label, Vec<Label>)]) -> Wto {
+        Wto::new(
+            &cfg_from_adjacency_list(adjacency),
+            EbpfRuntimeConfig::DEFAULT_MAX_LOOP_NESTING_DEPTH,
+        )
+        .expect("the test graphs do not nest deeply")
+    }
+
     /// The example graph from Section 3.1 of Bourdoncle (1993), used by multiple tests.
     fn figure_1_wto() -> Wto {
-        Wto::new(&cfg_from_adjacency_list(&[
+        build_wto(&[
             (Label::entry(), vec![l(1)]),
             (l(1), vec![l(2)]),
             (l(2), vec![l(3)]),
@@ -617,7 +654,7 @@ mod tests {
             (l(6), vec![l(5), l(7)]),
             (l(7), vec![l(3), l(8)]),
             (l(8), vec![Label::exit()]),
-        ]))
+        ])
     }
 
     /// Port of test_wto.cpp: "wto figure 1"
@@ -630,27 +667,27 @@ mod tests {
     /// Port of test_wto.cpp: "wto figure 2a"
     #[test]
     fn wto_figure_2a() {
-        let wto = Wto::new(&cfg_from_adjacency_list(&[
+        let wto = build_wto(&[
             (Label::entry(), vec![l(1)]),
             (l(1), vec![l(2), l(4)]),
             (l(2), vec![l(3)]),
             (l(3), vec![Label::exit()]),
             (l(4), vec![l(3), l(5)]),
             (l(5), vec![l(4)]),
-        ]));
+        ]);
         assert_eq!(format!("{wto}"), "entry 1 ( 4 5 ) 2 3 exit \n");
     }
 
     /// Port of test_wto.cpp: "wto figure 2b"
     #[test]
     fn wto_figure_2b() {
-        let wto = Wto::new(&cfg_from_adjacency_list(&[
+        let wto = build_wto(&[
             (Label::entry(), vec![l(1)]),
             (l(1), vec![l(2), l(4)]),
             (l(2), vec![l(3)]),
             (l(3), vec![l(1), Label::exit()]),
             (l(4), vec![l(3)]),
-        ]));
+        ]);
         assert_eq!(format!("{wto}"), "entry ( 1 4 2 3 ) exit \n");
     }
 
@@ -690,13 +727,76 @@ mod tests {
         assert_eq!(heads, vec![l(3), l(5)]);
     }
 
+    /// `depth` cycles nested in one another: 1 -> 2 -> ... -> depth, with a back
+    /// edge from the last vertex to every vertex (itself included).
+    fn nested_cycles_cfg(depth: i32) -> Cfg {
+        let mut adjacency = vec![(Label::entry(), vec![l(1)])];
+        for i in 1..depth {
+            adjacency.push((l(i), vec![l(i + 1)]));
+        }
+        let mut last: Vec<Label> = (1..=depth).map(l).collect();
+        last.push(Label::exit());
+        adjacency.push((l(depth), last));
+        cfg_from_adjacency_list(&adjacency)
+    }
+
+    fn count_heads(wto: &Wto) -> i32 {
+        let mut heads = 0;
+        wto.for_each_loop_head(&mut |_| heads += 1);
+        heads
+    }
+
+    /// Port of test_wto.cpp: "wto nesting depth is bounded"
+    #[test]
+    fn wto_nesting_depth_is_bounded() {
+        let limit = EbpfRuntimeConfig::DEFAULT_MAX_LOOP_NESTING_DEPTH;
+        let wto = Wto::new(&nested_cycles_cfg(limit), limit).unwrap();
+        assert_eq!(count_heads(&wto), limit);
+
+        let error = Wto::new(&nested_cycles_cfg(limit + 1), limit)
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains(&format!(
+                "loop nesting depth exceeds {limit} (max_loop_nesting_depth)"
+            )),
+            "{error}"
+        );
+        // Deep enough to overflow the stack in any consumer that recurses on nesting depth.
+        assert!(
+            Wto::new(
+                &nested_cycles_cfg(20000),
+                EbpfRuntimeConfig::MAX_LOOP_NESTING_DEPTH_LIMIT
+            )
+            .is_err()
+        );
+    }
+
+    /// Port of test_wto.cpp: "max_loop_nesting_depth sets the deepest nest a Wto accepts"
+    #[test]
+    fn wto_nesting_depth_limit_is_configurable() {
+        // Lowered, it rejects a nest the default accepts.
+        assert!(Wto::new(&nested_cycles_cfg(4), 4).is_ok());
+        assert!(Wto::new(&nested_cycles_cfg(5), 4).is_err());
+
+        // At the ceiling, the consumers that recurse once per level (construction,
+        // printing and drop) handle the deepest nest the option can admit.
+        let ceiling = EbpfRuntimeConfig::MAX_LOOP_NESTING_DEPTH_LIMIT;
+        {
+            let wto = Wto::new(&nested_cycles_cfg(ceiling), ceiling).unwrap();
+            assert_eq!(count_heads(&wto), ceiling);
+            assert!(!wto.to_string().is_empty());
+        }
+        assert!(Wto::new(&nested_cycles_cfg(ceiling + 1), ceiling).is_err());
+    }
+
     #[test]
     fn wto_is_component_member() {
-        let wto = Wto::new(&cfg_from_adjacency_list(&[
+        let wto = build_wto(&[
             (Label::entry(), vec![l(1)]),
             (l(1), vec![l(2)]),
             (l(2), vec![l(1), Label::exit()]),
-        ]));
+        ]);
         // The WTO should be: entry (1 2) exit
         // Check that 1 and 2 are members of the cycle.
         for component in wto.iter() {

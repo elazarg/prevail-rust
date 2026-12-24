@@ -7,7 +7,7 @@
 //! Uses an interleaved forward fixpoint iteration strategy with widening
 //! and narrowing, driven by the Weak Topological Ordering (WTO) of the CFG.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use crate::arith::extended_number::ExtendedNumber;
@@ -15,7 +15,7 @@ use crate::arith::number::Number;
 use crate::cfg::graph::Cfg;
 use crate::cfg::label::Label;
 use crate::cfg::wto::{CycleOrLabel, Wto, WtoCycle, is_component_member};
-use crate::crab::ebpf_checker::ebpf_domain_check;
+use crate::crab::ebpf_checker::{ebpf_domain_check, ebpf_domain_check_instruction};
 use crate::crab::ebpf_domain::{DomainContext, EbpfDomain, VerificationError};
 use crate::crab::ebpf_transformer::{ebpf_domain_initialize_loop_counter, ebpf_domain_transform};
 use crate::crab::interval::Interval;
@@ -23,6 +23,7 @@ use crate::crab::string_constraints::StringInvariant;
 use crate::crab::var_registry::VariableRegistry;
 use crate::ir::syntax::{Assertion, Instruction};
 use crate::result::{AnalysisResult, InvariantMapPair, extract_instruction_deps};
+use crate::spec::config::RuntimeInputError;
 
 // ============================================================================
 // Program trait
@@ -68,11 +69,16 @@ fn extrapolate(
 
 /// Refine (narrow) between `before` and `after` during the descending
 /// iteration sequence.
-fn refine(before: &EbpfDomain, after: &EbpfDomain, iteration: u32) -> EbpfDomain {
+fn refine(
+    before: &EbpfDomain,
+    after: &EbpfDomain,
+    iteration: u32,
+    registry: &mut VariableRegistry,
+) -> EbpfDomain {
     if iteration == 1 {
-        before.meet(after)
+        before.meet(after, registry)
     } else {
-        before.narrow(after)
+        before.narrow(after, registry)
     }
 }
 
@@ -103,9 +109,14 @@ struct FwdFixpointIterator<'a, P: Program> {
 }
 
 impl<'a, P: Program> FwdFixpointIterator<'a, P> {
-    fn new(prog: &'a P, ctx: &'a DomainContext<'a>, registry: &'a mut VariableRegistry) -> Self {
+    /// Fails if loops nest deeper than `max_loop_nesting_depth`.
+    fn new(
+        prog: &'a P,
+        ctx: &'a DomainContext<'a>,
+        registry: &'a mut VariableRegistry,
+    ) -> Result<Self, RuntimeInputError> {
         let cfg = prog.cfg();
-        let wto = Wto::new(cfg);
+        let wto = Wto::new(cfg, ctx.runtime().max_loop_nesting_depth)?;
         let mut result = AnalysisResult::new();
 
         // Initialize all labels with bottom invariants.
@@ -121,7 +132,7 @@ impl<'a, P: Program> FwdFixpointIterator<'a, P> {
             );
         }
 
-        FwdFixpointIterator {
+        Ok(FwdFixpointIterator {
             prog,
             cfg,
             wto,
@@ -129,7 +140,7 @@ impl<'a, P: Program> FwdFixpointIterator<'a, P> {
             ctx,
             registry,
             skip: true,
-        }
+        })
     }
 
     // ========================================================================
@@ -267,6 +278,40 @@ impl<'a, P: Program> FwdFixpointIterator<'a, P> {
             if let Some(error) = error {
                 self.set_error(label, error);
             }
+        }
+    }
+
+    /// Some rules are about an instruction, not about one state of it
+    /// (`ebpf_domain_check_instruction`). This gathers, for each instruction, the reachable states of
+    /// all its copies: the labels that differ only in the call sites their subprogram was inlined at.
+    fn find_instruction_errors(&mut self) {
+        let mut errors: Vec<(Label, VerificationError)> = Vec::new();
+        {
+            let mut copies: BTreeMap<(i32, i32), Vec<(&Label, &EbpfDomain)>> = BTreeMap::new();
+            for (label, pair) in &self.result.invariants {
+                if !pair.pre.is_bottom() {
+                    copies
+                        .entry((label.from, label.to))
+                        .or_default()
+                        .push((label, &pair.pre));
+                }
+            }
+            for copies in copies.values() {
+                let states: Vec<&EbpfDomain> = copies.iter().map(|&(_, pre)| pre).collect();
+                let ins = self.prog.instruction_at(copies[0].0);
+                if let Some(error) =
+                    ebpf_domain_check_instruction(&states, ins, self.ctx, self.registry)
+                {
+                    for &(label, _) in copies {
+                        let mut at_label = error.clone();
+                        at_label.label = Some(label.clone());
+                        errors.push((label.clone(), at_label));
+                    }
+                }
+            }
+        }
+        for (label, error) in errors {
+            self.set_error(&label, error);
         }
     }
 
@@ -416,7 +461,7 @@ impl<'a, P: Program> FwdFixpointIterator<'a, P> {
                 if iteration > DESCENDING_ITERATIONS {
                     break;
                 }
-                let refined = refine(&invariant, &new_pre, iteration);
+                let refined = refine(&invariant, &new_pre, iteration, self.registry);
                 // Narrowing is descending, so refined <= invariant by construction. The
                 // reverse ordering means narrowing made no semantic progress. Keep the
                 // result so any canonicalized representation or auxiliary stack-cell
@@ -441,8 +486,8 @@ impl<'a, P: Program> FwdFixpointIterator<'a, P> {
         entry_inv: EbpfDomain,
         ctx: &'a DomainContext<'a>,
         registry: &'a mut VariableRegistry,
-    ) -> AnalysisResult {
-        let mut analyzer = FwdFixpointIterator::new(prog, ctx, registry);
+    ) -> Result<AnalysisResult, RuntimeInputError> {
+        let mut analyzer = FwdFixpointIterator::new(prog, ctx, registry)?;
         analyzer.result.max_call_depth = analyzer.max_call_depth();
 
         if ctx.runtime().check_for_termination {
@@ -471,6 +516,9 @@ impl<'a, P: Program> FwdFixpointIterator<'a, P> {
             analyzer.visit_component(component);
         }
 
+        if !analyzer.result.failed {
+            analyzer.find_instruction_errors();
+        }
         if !analyzer.result.failed && ctx.runtime().check_for_termination {
             analyzer.find_termination_errors();
             if !analyzer.result.failed {
@@ -485,7 +533,7 @@ impl<'a, P: Program> FwdFixpointIterator<'a, P> {
             Interval::top()
         };
         analyzer.result.exit_value = exit_value;
-        analyzer.result
+        Ok(analyzer.result)
     }
 }
 
@@ -502,7 +550,7 @@ pub fn analyze<P: Program>(
     prog: &P,
     ctx: &DomainContext,
     registry: &mut VariableRegistry,
-) -> AnalysisResult {
+) -> Result<AnalysisResult, RuntimeInputError> {
     let init_r1 = ctx
         .program_info
         .program_type
@@ -521,7 +569,7 @@ pub fn analyze_with_entry<P: Program>(
     entry: &StringInvariant,
     ctx: &DomainContext,
     registry: &mut VariableRegistry,
-) -> AnalysisResult {
+) -> Result<AnalysisResult, RuntimeInputError> {
     let entry_inv = EbpfDomain::from_constraints(
         entry.value(),
         ctx.runtime().setup_constraints,

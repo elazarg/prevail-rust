@@ -358,6 +358,7 @@ pub fn parse_types(
                     name: name.clone(),
                     members,
                     size_in_bytes: raw.size_or_type,
+                    kind_flag: btf_type_info_kind_flag(raw.info),
                 }
             }
 
@@ -375,6 +376,7 @@ pub fn parse_types(
                     name: name.clone(),
                     members,
                     size_in_bytes: raw.size_or_type,
+                    kind_flag: btf_type_info_kind_flag(raw.info),
                 }
             }
 

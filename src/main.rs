@@ -117,10 +117,30 @@ struct Cli {
           value_parser = clap::value_parser!(i32).range(1..=EbpfRuntimeConfig::MAX_CALL_STACK_FRAMES_LIMIT as i64))]
     max_call_stack_frames: i32,
 
-    /// Maximum packet size in bytes (default: 65535)
+    /// Maximum number of inlined local call instances (default: 256)
+    #[arg(long = "max-inlined-calls", default_value_t = EbpfRuntimeConfig::DEFAULT_MAX_INLINED_CALLS,
+          value_parser = clap::value_parser!(i32).range(1..=EbpfRuntimeConfig::MAX_INLINED_CALLS_LIMIT as i64))]
+    max_inlined_calls: i32,
+
+    /// Maximum packet offset in a pointer comparison (default: 65535)
     #[arg(long = "max-packet-size", default_value_t = EbpfRuntimeConfig::DEFAULT_MAX_PACKET_SIZE,
           value_parser = clap::value_parser!(i32).range(1..=EbpfRuntimeConfig::MAX_PACKET_SIZE_LIMIT as i64))]
     max_packet_size: i32,
+
+    /// Maximum depth of nested loops (default: 32)
+    #[arg(long = "max-loop-nesting-depth", default_value_t = EbpfRuntimeConfig::DEFAULT_MAX_LOOP_NESTING_DEPTH,
+          value_parser = clap::value_parser!(i32).range(1..=EbpfRuntimeConfig::MAX_LOOP_NESTING_DEPTH_LIMIT as i64))]
+    max_loop_nesting_depth: i32,
+
+    /// Maximum number of iterations of a loop, with --termination (default: 100000)
+    #[arg(long = "max-loop-iterations", default_value_t = EbpfRuntimeConfig::DEFAULT_MAX_LOOP_ITERATIONS,
+          value_parser = clap::value_parser!(i32).range(1..=EbpfRuntimeConfig::MAX_LOOP_ITERATIONS_LIMIT as i64))]
+    max_loop_iterations: i32,
+
+    /// Maximum number of maps a map register may range over (default: 32)
+    #[arg(long = "max-map-fd-range", default_value_t = EbpfRuntimeConfig::DEFAULT_MAX_MAP_FD_RANGE,
+          value_parser = clap::value_parser!(i32).range(1..=EbpfRuntimeConfig::MAX_MAP_FD_RANGE_LIMIT as i64))]
+    max_map_fd_range: i32,
 
     /// Include conformance groups
     #[arg(long = "include_groups", value_delimiter = ',',
@@ -217,8 +237,26 @@ fn print_help() {
     );
     println!("          --max-call-stack-frames INT:INT in [1 - 128] ");
     println!("                              Maximum number of nested function calls (default: 8)");
+    println!("          --max-inlined-calls INT:INT in [1 - 1048576] ");
+    println!(
+        "                              Maximum number of inlined local call instances (default: 256)"
+    );
     println!("          --max-packet-size INT:INT in [1 - 1073741824] ");
-    println!("                              Maximum packet size in bytes (default: 65535)");
+    println!(
+        "                              Maximum packet offset in a pointer comparison (default: 65535)"
+    );
+    println!("          --max-loop-nesting-depth INT:INT in [1 - 64] ");
+    println!("                              Maximum depth of nested loops (default: 32)");
+    println!("          --max-loop-iterations INT:INT in [1 - 1073741824] ");
+    println!(
+        "                              Maximum number of iterations of a loop, with --termination"
+    );
+    println!("                              (default: 100000)");
+    println!("          --max-map-fd-range INT:INT in [1 - 65536] ");
+    println!(
+        "                              Maximum number of maps a map register may range over (default:"
+    );
+    println!("                              32)");
     println!(
         "          --include_groups GROUPS:{{atomic32,atomic64,base32,base64,callx,divmul32,divmul64,packet}} "
     );
@@ -301,6 +339,10 @@ fn main() -> ExitCode {
             subprogram_stack_size: cli.stack_size,
             max_call_stack_frames: cli.max_call_stack_frames,
             max_packet_size: cli.max_packet_size,
+            max_inlined_calls: cli.max_inlined_calls,
+            max_loop_nesting_depth: cli.max_loop_nesting_depth,
+            max_loop_iterations: cli.max_loop_iterations,
+            max_map_fd_range: cli.max_map_fd_range,
         },
         verbosity_opts: VerbosityOptions {
             simplify,
@@ -371,7 +413,14 @@ fn main() -> ExitCode {
         if !cli.list {
             println!("available programs:");
         }
-        for p in elf.list_programs(&mut rust_platform) {
+        let programs = match elf.list_programs(&mut rust_platform) {
+            Ok(programs) => programs,
+            Err(e) => {
+                eprintln!("error listing programs: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        for p in programs {
             print!("section={} function={}", p.section_name, p.function_name);
             if p.reject_load {
                 print!(" [reject_load: {}]", p.reject_load_reason);
@@ -474,7 +523,13 @@ fn main() -> ExitCode {
     };
 
     let mut registry = VariableRegistry::new();
-    let result = fwd_analyzer::analyze(&program, &ctx, &mut registry);
+    let result = match fwd_analyzer::analyze(&program, &ctx, &mut registry) {
+        Ok(result) => result,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     if !cli.quiet {
         if opts.verbosity_opts.print_invariants {

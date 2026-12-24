@@ -48,7 +48,7 @@ fn analyze_bpf_lb_dlb_l4_from_netdev() -> (prevail::result::AnalysisResult, Vari
         platform: &platform,
     };
     let mut registry = VariableRegistry::new();
-    let result = fwd_analyzer::analyze(&program, &ctx, &mut registry);
+    let result = fwd_analyzer::analyze(&program, &ctx, &mut registry).expect("analysis failed");
     assert!(
         !result.failed,
         "verification failed before parity assertion: {:?}",

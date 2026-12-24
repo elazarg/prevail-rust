@@ -64,6 +64,14 @@ in mind when bumping upstream:
 - **BTF is ported and used natively in Rust.**
   Rust has its own `src/btf/` implementation used by ELF loading and CO-RE
   relocation handling; it is not a direct runtime link to upstream `libbtf`.
+- **Names in an object must be UTF-8.**
+  The loader refuses an ELF object with a symbol name, the name of an executable
+  section, or a BTF string that is not valid UTF-8. Upstream compares names as
+  bytes and accepts them.
+- **Only 64-bit little-endian objects are read.**
+  Upstream also reads ELF32 objects, and those of the host's byte order.
+- **A BTF array type larger than 4 GiB is an error,** as it is in libbpf.
+  Upstream's libbtf wraps the size.
 - **Canonical fixtures come from upstream submodule.**
   YAML tests and schema are read from `tests/upstream/test-data/` and
   `tests/upstream/test-schema.yaml`, not duplicated in this repo.

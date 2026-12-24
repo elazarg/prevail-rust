@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::label::Label;
 
 /// Adjacency information for a single node in the CFG.
+#[derive(Clone)]
 struct Adjacent {
     parents: BTreeSet<Label>,
     children: BTreeSet<Label>,
@@ -25,6 +26,7 @@ impl Adjacent {
 /// Control-Flow Graph.
 ///
 /// Nodes are `Label`s. Every CFG has an entry and an exit node.
+#[derive(Clone)]
 pub struct Cfg {
     neighbours: BTreeMap<Label, Adjacent>,
 }

@@ -3,6 +3,7 @@
 
 //! Pure helper functions ported from `src/ir/unmarshal.cpp`.
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use crate::cfg::label::Label;
@@ -18,6 +19,75 @@ use crate::spec::type_descriptors::ProgramInfo;
 use crate::spec::vm_isa::*;
 
 pub use crate::linux::linux_platform::conformance_groups;
+
+/// `rX <op>= 32` on 64 bits.
+fn shift32(dst: Reg, op: BinOp) -> Instruction {
+    Instruction::Bin(Bin {
+        op,
+        dst,
+        v: Value::Imm(Imm { v: 32 }),
+        is64: true,
+        lddw: false,
+    })
+}
+
+/// The labels that control can reach other than by falling through: jump and local call targets,
+/// and the functions whose address is loaded by an lddw.
+fn branch_targets(prog: &InstructionSeq) -> BTreeSet<Label> {
+    prog.iter()
+        .filter_map(|(_, ins, _)| match ins {
+            Instruction::Jmp(jmp) => Some(jmp.target.clone()),
+            Instruction::CallLocal(call) => Some(call.target.clone()),
+            Instruction::LoadPseudo(LoadPseudo { addr, .. })
+                if addr.kind == PseudoAddressKind::CodeAddr =>
+            {
+                Some(Label::new(addr.imm))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Merge `(rX <<= 32; rX >>>= 32)` into `wX = rX`
+///       `(rX <<= 32; rX >>= 32)`  into `rX s32= rX`.
+///
+/// The pair must lie in one basic block: a merge drops the label of the second shift, so it is done
+/// only when nothing branches there.
+fn merge_shift_pairs(prog: InstructionSeq) -> InstructionSeq {
+    let targets = branch_targets(&prog);
+    let mut merged = InstructionSeq::with_capacity(prog.len());
+    let mut iter = prog.into_iter().peekable();
+    while let Some((label, ins, line_info)) = iter.next() {
+        if let Instruction::Bin(shl) = &ins
+            && ins == shift32(shl.dst, BinOp::LSH)
+            && let Some((next_label, next_ins, _)) = iter.peek()
+            && !targets.contains(next_label)
+        {
+            let dst = shl.dst;
+            let replacement = if *next_ins == shift32(dst, BinOp::RSH) {
+                Some((BinOp::MOV, false))
+            } else if *next_ins == shift32(dst, BinOp::ARSH) {
+                Some((BinOp::MOVSX32, true))
+            } else {
+                None
+            };
+            if let Some((op, is64)) = replacement {
+                iter.next();
+                let mov = Instruction::Bin(Bin {
+                    op,
+                    dst,
+                    v: Value::Reg(dst),
+                    is64,
+                    lddw: false,
+                });
+                merged.push((label, mov, line_info));
+                continue;
+            }
+        }
+        merged.push((label, ins, line_info));
+    }
+    merged
+}
 
 /// Returns true if the opcode class is a load (LD/LDX), false for store (ST/STX).
 fn get_mem_is_load(opcode: u8) -> bool {
@@ -59,7 +129,6 @@ fn jmp_op_to_cond(op: JmpOp) -> ConditionOp {
 #[derive(Debug, PartialEq)]
 pub enum UnmarshalError {
     InvalidInstruction { pc: usize, message: String },
-    ZeroLengthProgram,
     InvalidOptions(String),
 }
 
@@ -67,7 +136,6 @@ impl std::fmt::Display for UnmarshalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             UnmarshalError::InvalidInstruction { pc, message } => write!(f, "{pc}: {message}"),
-            UnmarshalError::ZeroLengthProgram => write!(f, "Zero length programs are not allowed"),
             UnmarshalError::InvalidOptions(msg) => write!(f, "Invalid verifier options: {msg}"),
         }
     }
@@ -148,7 +216,10 @@ impl<'a> Unmarshaller<'a> {
                     0 => Ok(Ok(BinOp::MOV)),
                     8 => Ok(Ok(BinOp::MOVSX8)),
                     16 => Ok(Ok(BinOp::MOVSX16)),
-                    32 => Ok(Ok(BinOp::MOVSX32)),
+                    // The 32-bit sign-extending move exists only in class ALU64 ({MOV, X, ALU}
+                    // sign-extends 8-bit and 16-bit operands only), so offset 32 is not a valid
+                    // encoding for opcode 0xbc.
+                    32 if (inst.opcode & INST_CLS_MASK) == INST_CLS_ALU64 => Ok(Ok(BinOp::MOVSX32)),
                     _ => Err(UnmarshalError::invalid_opcode(
                         pc,
                         "invalid offset for",
@@ -302,7 +373,7 @@ impl<'a> Unmarshaller<'a> {
                 };
 
                 if !options.runtime.allow_division_by_zero
-                    && (op == BinOp::UDIV || op == BinOp::UMOD)
+                    && matches!(op, BinOp::UDIV | BinOp::UMOD | BinOp::SDIV | BinOp::SMOD)
                     && let Value::Imm(imm) = ins.v
                     && imm.v == 0
                 {
@@ -555,20 +626,42 @@ impl<'a> Unmarshaller<'a> {
                 inst.opcode,
             ));
         }
+        if inst.dst() == R10_STACK_POINTER {
+            return Err(UnmarshalError::invalid(pc, "invalid target r10"));
+        }
         if inst.dst() > R10_STACK_POINTER {
             return Err(UnmarshalError::invalid(pc, "bad register"));
         }
 
         match inst.src_raw() {
-            INST_LD_MODE_IMM => Ok(Instruction::Bin(Bin {
-                op: BinOp::MOV,
-                dst: inst.dst(),
-                v: Value::Imm(Imm {
-                    v: merge(inst.imm, next_imm),
-                }),
-                is64: true,
-                lddw: true,
-            })),
+            INST_LD_MODE_IMM => {
+                let pseudo_kind = if self.info.extern_address_offsets.contains(&pc) {
+                    Some(PseudoAddressKind::ExternAddr)
+                } else if self.info.func_address_offsets.contains(&pc) {
+                    Some(PseudoAddressKind::FuncAddr)
+                } else {
+                    None
+                };
+                if let Some(kind) = pseudo_kind {
+                    return Ok(Instruction::LoadPseudo(LoadPseudo {
+                        dst: inst.dst(),
+                        addr: PseudoAddress {
+                            kind,
+                            imm: inst.imm,
+                            next_imm,
+                        },
+                    }));
+                }
+                Ok(Instruction::Bin(Bin {
+                    op: BinOp::MOV,
+                    dst: inst.dst(),
+                    v: Value::Imm(Imm {
+                        v: merge(inst.imm, next_imm),
+                    }),
+                    is64: true,
+                    lddw: true,
+                }))
+            }
             INST_LD_MODE_MAP_FD => {
                 if next.imm != 0 {
                     return Err(UnmarshalError::invalid(pc, "lddw uses reserved fields"));
@@ -600,11 +693,13 @@ impl<'a> Unmarshaller<'a> {
                 if next.imm != 0 {
                     return Err(UnmarshalError::invalid(pc, "lddw uses reserved fields"));
                 }
+                // The encoded imm is relative to the next slot, like a local call; the IR carries
+                // the target's label.
                 Ok(Instruction::LoadPseudo(LoadPseudo {
                     dst: inst.dst(),
                     addr: PseudoAddress {
                         kind: PseudoAddressKind::CodeAddr,
-                        imm: inst.imm,
+                        imm: Self::jump_target(inst.imm, insts, pc)?.from,
                         next_imm,
                     },
                 }))
@@ -636,6 +731,18 @@ impl<'a> Unmarshaller<'a> {
                 inst.opcode,
             )),
         }
+    }
+
+    fn jump_target(offset: i32, insts: &[EbpfInst], pc: usize) -> Result<Label, UnmarshalError> {
+        let target = (pc as i64 + 1).wrapping_add(i64::from(offset));
+        let target = usize::try_from(target)
+            .ok()
+            .filter(|&target| target < insts.len())
+            .ok_or_else(|| UnmarshalError::invalid(pc, "jump out of bounds"))?;
+        if insts[target].opcode == 0 {
+            return Err(UnmarshalError::invalid(pc, "jump to middle of lddw"));
+        }
+        Ok(Label::new(target as i32))
     }
 
     fn make_jmp(
@@ -685,15 +792,8 @@ impl<'a> Unmarshaller<'a> {
                             inst.opcode,
                         ));
                     }
-                    // (CPP) TODO: getJumpTarget validation
-                    let target_pc = (pc as isize + 1 + inst.imm as isize) as usize;
-                    if target_pc >= insts.len() {
-                        return Err(UnmarshalError::invalid(pc, "jump out of bounds"));
-                    }
-                    // We don't check for lddw middle here as getting that info is expensive?
-                    // C++ does `getJumpTarget`.
                     return Ok(Instruction::CallLocal(CallLocal {
-                        target: Label::new(target_pc as i32),
+                        target: Self::jump_target(inst.imm, insts, pc)?,
                         stack_frame_prefix: Rc::from(""),
                     }));
                 }
@@ -853,6 +953,7 @@ impl<'a> Unmarshaller<'a> {
                 }
                 Ok(Instruction::Exit(Exit {
                     stack_frame_prefix: Rc::from(""),
+                    after_tail_call: false,
                 }))
             }
             JmpOp::JA => {
@@ -909,14 +1010,9 @@ impl<'a> Unmarshaller<'a> {
                 } else {
                     inst.offset as i32
                 };
-                let target_pc = (pc as isize + 1 + offset as isize) as usize;
-                if target_pc >= insts.len() {
-                    return Err(UnmarshalError::invalid(pc, "jump out of bounds"));
-                }
-
                 Ok(Instruction::Jmp(Jmp {
                     cond: None,
-                    target: Label::new(target_pc as i32),
+                    target: Self::jump_target(offset, insts, pc)?,
                 }))
             }
             // All other JmpOp variants are conditional jumps
@@ -940,11 +1036,7 @@ impl<'a> Unmarshaller<'a> {
                     ));
                 }
 
-                let offset = i32::from(inst.offset);
-                let target_pc = (pc as isize + 1 + offset as isize) as usize;
-                if target_pc >= insts.len() {
-                    return Err(UnmarshalError::invalid(pc, "jump out of bounds"));
-                }
+                let target = Self::jump_target(i32::from(inst.offset), insts, pc)?;
 
                 if inst.dst() > R10_STACK_POINTER {
                     return Err(UnmarshalError::invalid(pc, "bad register"));
@@ -966,7 +1058,7 @@ impl<'a> Unmarshaller<'a> {
                         },
                         is64,
                     }),
-                    target: Label::new(target_pc as i32),
+                    target,
                 }))
             }
         }
@@ -982,7 +1074,12 @@ impl<'a> Unmarshaller<'a> {
         let mut prog = Vec::new();
         let mut exit_count = 0;
         if insts.is_empty() {
-            return Err(UnmarshalError::ZeroLengthProgram);
+            // Like every other fault of the program, so that the caller gets an error string for it.
+            // Instruction 0 is the one that is missing.
+            return Err(UnmarshalError::invalid(
+                0,
+                "Zero length programs are not allowed",
+            ));
         }
 
         let mut pc = 0;
@@ -1012,46 +1109,7 @@ impl<'a> Unmarshaller<'a> {
                     new_ins = self.make_mem_op(pc, inst)?;
                 }
                 Some(InstructionClass::ALU | InstructionClass::ALU64) => {
-                    let mut ins = self.make_alu_op(pc, inst, options)?;
-
-                    // Peephole opt: Merge (rX <<= 32; rX >>>= 32) into wX = rX
-                    if pc < insts.len() - 1
-                        && let Instruction::Bin(bin) = &ins
-                        && bin.op == BinOp::LSH
-                        && matches!(bin.v, Value::Imm(imm) if imm.v == 32)
-                        && bin.is64
-                    {
-                        let next = &insts[pc + 1];
-                        if InstructionClass::from_opcode(next.opcode)
-                            == Some(InstructionClass::ALU64)
-                            && let Ok(Instruction::Bin(next_bin)) =
-                                self.make_alu_op(pc + 1, next, options)
-                            && next_bin.dst == bin.dst
-                            && matches!(next_bin.v, Value::Imm(imm) if imm.v == 32)
-                            && next_bin.is64
-                        {
-                            if next_bin.op == BinOp::RSH {
-                                ins = Instruction::Bin(Bin {
-                                    op: BinOp::MOV,
-                                    dst: bin.dst,
-                                    v: Value::Reg(bin.dst),
-                                    is64: false,
-                                    lddw: false,
-                                });
-                                skip_instruction = true;
-                            } else if next_bin.op == BinOp::ARSH {
-                                ins = Instruction::Bin(Bin {
-                                    op: BinOp::MOVSX32,
-                                    dst: bin.dst,
-                                    v: Value::Reg(bin.dst),
-                                    is64: true,
-                                    lddw: false,
-                                });
-                                skip_instruction = true;
-                            }
-                        }
-                    }
-                    new_ins = ins;
+                    new_ins = self.make_alu_op(pc, inst, options)?;
                 }
                 Some(InstructionClass::JMP | InstructionClass::JMP32) => {
                     new_ins = self.make_jmp(pc, inst, insts)?;
@@ -1094,7 +1152,12 @@ impl<'a> Unmarshaller<'a> {
         if exit_count == 0 {
             self.note("no exit instruction".to_string());
         }
-
+        // Both shifts are base64 instructions but the merged wX = rX is base32: without base64,
+        // keep the pairs as they are so that instruction-support validation still sees and rejects
+        // them.
+        if self.platform.supported_conformance_groups() & conformance_groups::BASE64 != 0 {
+            prog = merge_shift_pairs(prog);
+        }
         Ok(prog)
     }
 }
@@ -1121,6 +1184,14 @@ pub fn unmarshal(
 // ============================================================================
 
 use crate::ir::call_proto::{self, ArgOutcome, ReturnTypeOutcome};
+
+/// Whether a helper of this return type, if it succeeds, does not return to its caller.
+pub fn is_tail_call_return_type(return_type: EbpfReturnType) -> bool {
+    matches!(
+        return_type,
+        EbpfReturnType::IntegerOrNoReturnIfSucceed | EbpfReturnType::VoidOrNoReturnIfSucceed
+    )
+}
 
 /// Convert a helper function id + platform into a `Call` instruction.
 ///
@@ -1153,6 +1224,8 @@ pub fn make_call_result(imm: i32, platform: &dyn EbpfPlatform) -> Result<Call, S
             reallocate_packet: proto.reallocate_packet,
             zero_args_mask: proto.zero_args_mask,
             allowed_map_types: proto.allowed_map_types,
+            is_tail_call: is_tail_call_return_type(proto.return_type),
+            modifies_map: proto.modifies_map,
             ..Default::default()
         },
         stack_frame_prefix: Rc::from(""),
@@ -1192,11 +1265,22 @@ pub fn make_call_result(imm: i32, platform: &dyn EbpfPlatform) -> Result<Call, S
                 );
                 return Ok(res);
             }
+            ArgOutcome::Callback => {
+                mark_unsupported(
+                    &mut res,
+                    format!(
+                        "helper takes a callback, and callback bodies are not analyzed: {}",
+                        proto.name
+                    ),
+                );
+                return Ok(res);
+            }
             ArgOutcome::MismatchedSize => {
                 mark_unsupported(
                     &mut res,
                     format!(
-                        "mismatched EBPF_ARGUMENT_TYPE_PTR_TO* and EBPF_ARGUMENT_TYPE_CONST_SIZE: {}",
+                        "Pointer argument not followed by EBPF_ARGUMENT_TYPE_CONST_SIZE or \
+                         EBPF_ARGUMENT_TYPE_CONST_SIZE_OR_ZERO: {}",
                         proto.name
                     ),
                 );

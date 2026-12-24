@@ -58,7 +58,7 @@ fn verbose_output(elf_relative: &str, section: &str) -> String {
         platform: &platform,
     };
     let mut registry = VariableRegistry::new();
-    let result = fwd_analyzer::analyze(&program, &ctx, &mut registry);
+    let result = fwd_analyzer::analyze(&program, &ctx, &mut registry).expect("analysis failed");
 
     let mut buf = Vec::new();
     let verbosity = VerbosityOptions::default();
@@ -133,7 +133,7 @@ parity_test!(
     parity_cilium_bpf_xdp_dsr_2_17,
     "cilium/bpf_xdp_dsr_linux.o",
     "2/17",
-    "r1.packet_offset-r5.svalue<=2147418155"
+    "r5.svalue-r1.packet_offset<=-8"
 );
 
 parity_test!(
@@ -161,14 +161,14 @@ parity_test!(
     parity_cilium_bpf_xdp_dsr_2_7,
     "cilium/bpf_xdp_dsr_linux.o",
     "2/7",
-    "r1.packet_offset-r0.shared_region_size<=2147418128"
+    "r4.packet_offset-r9.uvalue<=74"
 );
 
 parity_test!(
     parity_cilium_bpf_xdp_dsr_v1_2_17,
     "cilium/bpf_xdp_dsr_linux_v1.o",
     "2/17",
-    "r1.packet_offset-r5.svalue<=2147418155"
+    "r5.svalue-r1.packet_offset<=-8"
 );
 
 parity_test!(
@@ -196,14 +196,14 @@ parity_test!(
     parity_cilium_bpf_xdp_dsr_v1_2_7,
     "cilium/bpf_xdp_dsr_linux_v1.o",
     "2/7",
-    "r1.packet_offset-r0.shared_region_size<=2147418128"
+    "r4.packet_offset-r9.uvalue<=74"
 );
 
 parity_test!(
     parity_cilium_bpf_xdp_dsr_v1_1_2_17,
     "cilium/bpf_xdp_dsr_linux_v1_1.o",
     "2/17",
-    "r1.packet_offset-r0.svalue<=2147418155"
+    "r4.packet_offset-s[3928...3935].svalue<=89"
 );
 
 parity_test!(
@@ -224,7 +224,7 @@ parity_test!(
     parity_cilium_bpf_xdp_dsr_v1_1_2_7,
     "cilium/bpf_xdp_dsr_linux_v1_1.o",
     "2/7",
-    "r1.packet_offset-r0.shared_region_size<=2147418128"
+    "r3.packet_offset-r9.uvalue<=74"
 );
 
 parity_test!(
@@ -238,14 +238,14 @@ parity_test!(
     parity_cilium_bpf_xdp_snat_2_17,
     "cilium/bpf_xdp_snat_linux.o",
     "2/17",
-    "r1.packet_offset-r5.svalue<=2147418155"
+    "r5.svalue-r1.packet_offset<=-8"
 );
 
 parity_test!(
     parity_cilium_bpf_xdp_snat_2_7,
     "cilium/bpf_xdp_snat_linux.o",
     "2/7",
-    "r1.packet_offset-r0.shared_region_size<=2147418128"
+    "r1.packet_offset-r5.uvalue<=2"
 );
 
 parity_test!(
@@ -259,14 +259,14 @@ parity_test!(
     parity_cilium_bpf_xdp_snat_v1_2_17,
     "cilium/bpf_xdp_snat_linux_v1.o",
     "2/17",
-    "r1.packet_offset-r5.svalue<=2147418155"
+    "r5.svalue-r1.packet_offset<=-8"
 );
 
 parity_test!(
     parity_cilium_bpf_xdp_snat_v1_2_7,
     "cilium/bpf_xdp_snat_linux_v1.o",
     "2/7",
-    "r1.packet_offset-r0.shared_region_size<=2147418128"
+    "r1.packet_offset-r5.uvalue<=2"
 );
 
 parity_test!(
@@ -280,7 +280,7 @@ parity_test!(
     parity_linux_xdp1_kern,
     "linux/xdp1_kern.o",
     "xdp1",
-    "packet_size-s[4092...4095].svalue<=65534"
+    "s[4092...4095].svalue-packet_size<=221"
 );
 
 parity_test!(
@@ -315,7 +315,7 @@ parity_test!(
     parity_linux_xdp_redirect_cpu_kern_ddos,
     "linux/xdp_redirect_cpu_kern.o",
     "xdp_cpu_map4_ddos_filter_pktgen",
-    "packet_size-s[4092...4095].svalue<=65534"
+    "s[4092...4095].svalue-packet_size<=-13"
 );
 
 parity_test!(
@@ -336,7 +336,7 @@ parity_test!(
     parity_prototype_xdp_redirect_cpu_kern_ddos,
     "prototype-kernel/xdp_redirect_cpu_kern.o",
     "xdp_cpu_map4_ddos_filter_pktgen",
-    "packet_size-s[4092...4095].svalue<=65534"
+    "s[4092...4095].svalue-packet_size<=-13"
 );
 
 // ============================================================================

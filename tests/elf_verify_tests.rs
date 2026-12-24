@@ -58,7 +58,7 @@ fn verify_section(path: &str, section: &str, opts: &EbpfVerifierOptions) -> bool
         platform: &platform,
     };
     let mut registry = VariableRegistry::new();
-    let result = fwd_analyzer::analyze(&program, &ctx, &mut registry);
+    let result = fwd_analyzer::analyze(&program, &ctx, &mut registry).expect("analysis failed");
     !result.failed
 }
 
@@ -104,7 +104,8 @@ fn verify_program(
                 platform: &platform,
             };
             let mut registry = VariableRegistry::new();
-            let result = fwd_analyzer::analyze(&program, &ctx, &mut registry);
+            let result =
+                fwd_analyzer::analyze(&program, &ctx, &mut registry).expect("analysis failed");
             return !result.failed;
         }
     }
@@ -151,7 +152,7 @@ fn try_verify_section(path: &str, section: &str, opts: &EbpfVerifierOptions) -> 
         platform: &platform,
     };
     let mut registry = VariableRegistry::new();
-    let result = fwd_analyzer::analyze(&program, &ctx, &mut registry);
+    let result = fwd_analyzer::analyze(&program, &ctx, &mut registry).expect("analysis failed");
     !result.failed
 }
 
@@ -203,7 +204,8 @@ fn try_verify_program(
                 platform: &platform,
             };
             let mut registry = VariableRegistry::new();
-            let result = fwd_analyzer::analyze(&program, &ctx, &mut registry);
+            let result =
+                fwd_analyzer::analyze(&program, &ctx, &mut registry).expect("analysis failed");
             return !result.failed;
         }
     }
@@ -392,8 +394,8 @@ fn verify_build_packet_access() {
 }
 
 #[test]
-fn verify_build_tail_call() {
-    assert!(verify_section(
+fn reject_build_tail_call() {
+    assert!(!try_verify_section(
         "ebpf-samples/build/tail_call.o",
         "xdp_prog",
         &default_opts()
@@ -476,9 +478,11 @@ fn verify_build_global_variable() {
 // build/ samples: multi-program (bpf2bpf, prog_array)
 // ============================================================================
 
+/// A subprogram analyzed on its own takes its pointer argument for the context of a program in an
+/// unrecognized section, which admits a store only where an `__sk_buff` program may make one.
 #[test]
-fn verify_build_bpf2bpf_add1() {
-    assert!(verify_program(
+fn fail_build_bpf2bpf_add1() {
+    assert!(!verify_program(
         "ebpf-samples/build/bpf2bpf.o",
         ".text",
         "add1",
@@ -487,9 +491,11 @@ fn verify_build_bpf2bpf_add1() {
     ));
 }
 
+/// A subprogram analyzed on its own takes its pointer argument for the context of a program in an
+/// unrecognized section, which admits a store only where an `__sk_buff` program may make one.
 #[test]
-fn verify_build_bpf2bpf_add2() {
-    assert!(verify_program(
+fn fail_build_bpf2bpf_add2() {
+    assert!(!verify_program(
         "ebpf-samples/build/bpf2bpf.o",
         ".text",
         "add2",
@@ -642,7 +648,7 @@ fn reject_build_packet_overflow() {
 
 #[test]
 fn reject_build_packet_reallocate() {
-    assert!(!verify_section(
+    assert!(!try_verify_section(
         "ebpf-samples/build/packet_reallocate.o",
         "socket_filter",
         &default_opts()
@@ -2761,9 +2767,7 @@ verify_program_pass!(
 // ============================================================================
 
 #[test]
-#[should_panic(expected = "known imprecision")]
-fn fail_cilium_examples_uretprobe_bpf_x86_bpfel() {
-    // C++ marks this as [!shouldfail] — known imprecision
+fn cilium_examples_uretprobe_bpf_x86_bpfel() {
     let mut platform = LinuxPlatform::new();
     let opts = default_opts();
     let mut raw_progs = elf_loader::read_elf_file(
@@ -2797,10 +2801,10 @@ fn fail_cilium_examples_uretprobe_bpf_x86_bpfel() {
         platform: &platform2,
     };
     let mut registry = VariableRegistry::new();
-    let result = fwd_analyzer::analyze(&program, &ctx, &mut registry);
+    let result = fwd_analyzer::analyze(&program, &ctx, &mut registry).expect("analysis failed");
     assert!(
         !result.failed,
-        "Expected cilium-examples uretprobe_bpf_x86_bpfel.o to pass (known imprecision)"
+        "Expected cilium-examples uretprobe_bpf_x86_bpfel.o to pass"
     );
 }
 
@@ -2969,8 +2973,9 @@ verify_section_reject!(reject_build_wronghelper, "build", "wronghelper.o", "xdp"
 
 // build/ additional expected failures
 verify_section_expected_fail!(fail_build_badmapptr, "build", "badmapptr.o", "test");
-verify_section_expected_fail!(
-    fail_build_bpf_loop_helper_xdp,
+// The helper takes a callback, and callback bodies are not analyzed.
+verify_section_reject!(
+    reject_build_bpf_loop_helper_xdp,
     "build",
     "bpf_loop_helper.o",
     "xdp"
@@ -2981,14 +2986,17 @@ verify_section_expected_fail!(
     "bpf_loop_helper.o",
     ".text"
 );
-verify_section_pass!(
-    pass_build_correlated_branch,
+// Joining a packet pointer with a zero number loses the packet bounds check that holds only on the pointer
+// path.
+verify_section_expected_fail!(
+    fail_build_correlated_branch,
     "build",
     "correlated_branch.o",
     "xdp"
 );
-verify_section_expected_fail!(
-    fail_build_correlated_branch2,
+// The program calls a helper that Linux does not offer to its type.
+verify_section_reject!(
+    reject_build_correlated_branch2,
     "build",
     "correlated_branch2.o",
     "socket_filter"
@@ -3016,12 +3024,6 @@ verify_section_expected_fail!(
     ".text"
 );
 verify_section_expected_fail!(fail_build_loop_test_md, "build", "loop.o", "test_md");
-verify_section_expected_fail!(
-    fail_build_packet_reallocate_2,
-    "build",
-    "packet_reallocate.o",
-    "socket_filter"
-);
 verify_section_expected_fail!(
     fail_build_perf_event_array,
     "build",
@@ -3261,8 +3263,8 @@ verify_section_pass!(
 );
 
 // bcc/ expected failures (VerifierTypeTracking)
-verify_section_expected_fail!(
-    fail_bcc_bashreadline_uretprobe_readline,
+verify_section_pass!(
+    bcc_bashreadline_uretprobe_readline,
     "bcc",
     "bashreadline.bpf.o",
     "uretprobe/readline"
@@ -3409,14 +3411,14 @@ verify_program_expected_fail!(
     "bpf_usdt_arg",
     3
 );
-verify_section_expected_fail!(
-    fail_libbpf_bootstrap_usdt_usdt,
+verify_section_pass!(
+    libbpf_bootstrap_usdt_usdt,
     "libbpf-bootstrap",
     "usdt.bpf.o",
     "usdt"
 );
-verify_section_expected_fail!(
-    fail_libbpf_bootstrap_usdt_usdt_libc,
+verify_section_pass!(
+    libbpf_bootstrap_usdt_usdt_libc,
     "libbpf-bootstrap",
     "usdt.bpf.o",
     "usdt/libc.so.6:libc:setjmp"
@@ -3847,8 +3849,10 @@ verify_section_pass!(
     "test_global_func1.o",
     "tc"
 );
-verify_program_pass!(
-    linux_selftests_test_global_func_args_baz,
+// A subprogram analyzed on its own takes its pointer argument for the context of a program in an
+// unrecognized section, which admits a store only where an `__sk_buff` program may make one.
+verify_program_expected_fail!(
+    fail_linux_selftests_test_global_func_args_baz,
     "linux-selftests",
     "test_global_func_args.o",
     ".text",
@@ -3919,16 +3923,18 @@ verify_section_expected_fail!(
     "bloom_filter_map.o",
     ".text"
 );
-verify_program_expected_fail!(
-    fail_linux_selftests_bloom_filter_map_check_bloom,
+// The helper takes a callback, and callback bodies are not analyzed.
+verify_program_reject!(
+    reject_linux_selftests_bloom_filter_map_check_bloom,
     "linux-selftests",
     "bloom_filter_map.o",
     "fentry/__x64_sys_getpgid",
     "check_bloom",
     2
 );
-verify_program_expected_fail!(
-    fail_linux_selftests_bloom_filter_map_inner_map,
+// The helper takes a callback, and callback bodies are not analyzed.
+verify_program_reject!(
+    reject_linux_selftests_bloom_filter_map_inner_map,
     "linux-selftests",
     "bloom_filter_map.o",
     "fentry/__x64_sys_getpgid",
@@ -4151,8 +4157,9 @@ verify_section_expected_fail!(
     "kfree_skb.o",
     "tp_btf/kfree_skb"
 );
-verify_section_expected_fail!(
-    fail_linux_selftests_socket_cookie_prog_fexit,
+// The program calls a helper that Linux does not offer to its type.
+verify_section_reject!(
+    reject_linux_selftests_socket_cookie_prog_fexit,
     "linux-selftests",
     "socket_cookie_prog.o",
     "fexit/inet_stream_connect"
@@ -4198,8 +4205,10 @@ verify_section_pass!(
     "btf_map_init-el.elf",
     "socket/tail"
 );
-verify_section_pass!(
-    cilium_ebpf_constants_sk_lookup,
+// The returned verdict is loaded from a frozen read-only map, whose contents are not tracked, so it is not
+// known to be 0 or 1.
+verify_section_expected_fail!(
+    fail_cilium_ebpf_constants_sk_lookup,
     "cilium-ebpf",
     "constants-el.elf",
     "sk_lookup/"
@@ -4294,8 +4303,9 @@ verify_section_reject!(
     "kfunc-el.elf",
     "tc"
 );
-verify_program_pass!(
-    cilium_ebpf_kfunc_call_weak_kfunc,
+// The kfunc releases a reference, and reference lifetimes are not tracked.
+verify_program_reject!(
+    reject_cilium_ebpf_kfunc_call_weak_kfunc,
     "cilium-ebpf",
     "kfunc-el.elf",
     "tp_btf/task_newtask",
@@ -4972,8 +4982,9 @@ verify_program_pass!(
 );
 
 // cilium-ebpf/ expected failures (VerifierTypeTracking)
-verify_section_expected_fail!(
-    fail_cilium_ebpf_invalid_map_static_xdp,
+// The map definition is a static symbol, which the loader refuses.
+verify_section_reject!(
+    reject_cilium_ebpf_invalid_map_static_xdp,
     "cilium-ebpf",
     "invalid_map_static-el.elf",
     "xdp"
@@ -5078,8 +5089,9 @@ verify_section_expected_fail!(
     "loader_nobtf-el.elf",
     "static"
 );
-verify_section_expected_fail!(
-    fail_cilium_ebpf_subprog_reloc_xdp,
+// The helper takes a callback, and callback bodies are not analyzed.
+verify_section_reject!(
+    reject_cilium_ebpf_subprog_reloc_xdp,
     "cilium-ebpf",
     "subprog_reloc-el.elf",
     "xdp"

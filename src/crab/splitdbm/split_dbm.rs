@@ -14,7 +14,7 @@ use super::graph_ops::{
     close_over_edge, graph_join, graph_meet, graph_widen, select_potentials,
 };
 use super::graph_views::{GraphPerm, ReadableGraph, SubGraph};
-use super::{VertId, VertSet, Weight};
+use super::{VertId, VertSet, Weight, derived_weight};
 
 // =============================================================================
 // Side enum
@@ -65,8 +65,9 @@ fn compute_deferred(g_bounds: &dyn ReadableGraph, g_rel: &dyn ReadableGraph, sz:
             }
             if let Some(ws) = g_bounds.lookup(s, 0)
                 && let Some(wd) = g_bounds.lookup(0, d)
+                && let Some(w) = derived_weight(ws + wd)
             {
-                g_deferred.add_edge(s, ws + wd, d);
+                g_deferred.add_edge(s, w, d);
             }
         }
     }
@@ -324,10 +325,9 @@ impl SplitDBM {
     ///
     /// Returns false if infeasible.
     pub fn strengthen_bound(&mut self, v: VertId, side: Side, bound_value: &Weight) -> bool {
-        // One scratch space for every repair_potential call in this method: each
-        // call's underlying grow() reallocates an O(n^2) edge_marks matrix, so
-        // going through the self.repair_potential wrapper (a fresh ScratchSpace
-        // per call) would reallocate it on every predecessor/successor.
+        // One scratch space for every repair_potential call in this method: going
+        // through the self.repair_potential wrapper (a fresh ScratchSpace per call)
+        // would reallocate it on every predecessor/successor.
         let mut scratch = ScratchSpace::new();
         match side {
             Side::Left => {
@@ -348,7 +348,10 @@ impl SplitDBM {
                     .map(|e| (e.vert, e.val))
                     .collect();
                 for (pred, pred_val) in preds {
-                    self.g.update_edge(pred, pred_val + edge_weight, 0);
+                    let Some(derived) = derived_weight(pred_val + edge_weight) else {
+                        continue;
+                    };
+                    self.g.update_edge(pred, derived, 0);
                     if !graph_ops::repair_potential(
                         &mut scratch,
                         &self.g,
@@ -377,7 +380,10 @@ impl SplitDBM {
                     .map(|e| (e.vert, e.val))
                     .collect();
                 for (succ, succ_val) in succs {
-                    self.g.update_edge(0, succ_val + bound_value, succ);
+                    let Some(derived) = derived_weight(succ_val + bound_value) else {
+                        continue;
+                    };
+                    self.g.update_edge(0, derived, succ);
                     if !graph_ops::repair_potential(
                         &mut scratch,
                         &self.g,
@@ -527,7 +533,9 @@ impl SplitDBM {
                     if s != d {
                         let left_val = left_lb + gx.edge_val(0, d);
                         let right_val = right_lb + gy.edge_val(0, d);
-                        result.update_edge(s, std::cmp::max(left_val, right_val), d);
+                        if let Some(w) = derived_weight(std::cmp::max(left_val, right_val)) {
+                            result.update_edge(s, w, d);
+                        }
                     }
                 }
             }
@@ -1001,6 +1009,60 @@ mod tests {
                     "potential model violated on edge {s}→{}",
                     e.vert
                 );
+            }
+        }
+    }
+
+    /// The closure must follow paths whose edges alternate between the operands.
+    #[test]
+    fn meet_closes_over_alternating_paths() {
+        // Left only: 1->2, 3->4 and 3->5. Right only: 2->3. Both: 4->5. Each operand is closed.
+        let build = |edges: &[(VertId, i64, VertId)]| {
+            let mut dbm = SplitDBM::new();
+            for _ in 0..5 {
+                dbm.new_vertex();
+            }
+            for &(src, weight, dest) in edges {
+                dbm.g.add_edge(src, w(weight), dest);
+            }
+            dbm
+        };
+        let left = build(&[(1, 1, 2), (3, 1, 4), (4, 1, 5), (3, 2, 5)]);
+        let right = build(&[(2, 1, 3), (4, 1, 5)]);
+        let identity: Vec<VertId> = (0..6).collect();
+        let mut aligned = AlignedPair {
+            left: &left,
+            right: &right,
+            left_perm: identity.clone(),
+            right_perm: identity,
+            initial_potentials: vec![w(0); 6],
+        };
+        let result = SplitDBM::meet(&mut aligned).expect("should be feasible");
+
+        // The chain 1 -> 2 -> 3 -> 4 -> 5 of unit weights: s -> d has weight d - s for s < d.
+        for s in 1..=5 {
+            for d in 1..=5 {
+                let expected = (s < d).then(|| w(i64::from(d) - i64::from(s)));
+                assert_eq!(result.graph().lookup(s, d), expected.as_ref(), "{s} -> {d}");
+            }
+        }
+    }
+
+    /// Closure adds weights up, and a program can feed each sum into the next one.
+    #[test]
+    fn closure_keeps_derived_weights_in_range() {
+        let step = Number::from(1i128 << 64);
+        for negative in [false, true] {
+            let mut dbm = SplitDBM::new();
+            let chain: Vec<VertId> = (0..4).map(|_| dbm.new_vertex()).collect();
+            let weight = if negative { -step } else { step };
+            for pair in chain.windows(2) {
+                assert!(dbm.add_difference_constraint(pair[0], pair[1], &weight));
+            }
+            // A sum of 2^65 or more is not stored, and a sum below -2^65 is stored as -2^65.
+            let expected = negative.then(|| Number::from(-(1i128 << 65)));
+            for (s, d) in [(0, 2), (1, 3), (0, 3)] {
+                assert_eq!(dbm.graph().lookup(chain[s], chain[d]), expected.as_ref());
             }
         }
     }

@@ -14,21 +14,23 @@ use crate::crab::ebpf_domain::{DomainContext, EbpfDomain, VerificationError};
 use crate::crab::interval::Interval;
 use crate::crab::type_domain::reg_type;
 use crate::crab::type_encoding::{
-    DataKind, T_NUM, T_STACK, TS_MAP, TS_POINTER, TS_SINGLETON_PTR, TypeEncoding, TypeSet,
+    DataKind, T_NUM, T_STACK, TS_MAP, TS_NUM, TS_POINTER, TS_SINGLETON_PTR, TypeEncoding, TypeSet,
 };
 use crate::crab::type_to_number::{RegPack, reg_pack};
 use crate::crab::var_registry::VariableRegistry;
 use crate::ir::assertions::get_assertions;
+use crate::ir::program::tail_call_stack_violation;
 use crate::ir::syntax::{
     AccessType, Addable, Assertion, BoundedLoopCount, Comparable, FuncConstraint, Imm, Instruction,
-    TypeConstraint, ValidAccess, ValidArgZero, ValidCallbackTarget, ValidDivisor, ValidMapKeyValue,
-    ValidMapType, ValidSize, ValidStore, Value, ZeroCtxOffset,
+    NonNull, Reg, TypeConstraint, ValidAccess, ValidArgNonNull, ValidArgZero, ValidCallbackTarget,
+    ValidDivisor, ValidMapKeyValue, ValidMapType, ValidReturnValue, ValidSize, ValidStore, Value,
+    ZeroCtxOffset,
 };
 use crate::ir::unmarshal::make_call;
 use crate::spec::type_descriptors::{
-    EbpfStructDescriptor, EbpfStructFieldDescriptor, EbpfStructFieldPermission,
+    EbpfMapAccess, EbpfStructDescriptor, EbpfStructFieldDescriptor, EbpfStructFieldPermission,
 };
-use crate::spec::vm_isa::R10_STACK_POINTER;
+use crate::spec::vm_isa::{R0_RETURN_VALUE, R10_STACK_POINTER};
 
 fn is_power_of_two(size: i32) -> bool {
     size > 0 && (size & (size - 1)) == 0
@@ -38,41 +40,62 @@ fn field_is_present(field: &EbpfStructFieldDescriptor) -> bool {
     field.offset >= 0 && field.span > 0
 }
 
+/// One past the last byte of a field, over all of its elements.
+fn field_end(field: &EbpfStructFieldDescriptor) -> i32 {
+    field.offset + field.span * field.count
+}
+
 fn field_allows_access(
     field: &EbpfStructFieldDescriptor,
     offset: i32,
     size: i32,
     access_type: AccessType,
+    sign_extending: bool,
 ) -> bool {
-    if !field_is_present(field) {
+    if !field_is_present(field) || (sign_extending && field.no_sign_extension) {
         return false;
+    }
+    let mut field_offset = field.offset;
+    if field.count != 1 {
+        // An array: the access is judged against the element that holds its first byte.
+        if field.count < 1 || offset < field.offset || offset >= field_end(field) {
+            return false;
+        }
+        field_offset += (offset - field.offset) / field.span * field.span;
     }
     if access_type == AccessType::Write && field.permission == EbpfStructFieldPermission::ReadOnly {
         return false;
     }
-    if field.allow_narrow_access {
+    let narrow = if access_type == AccessType::Write {
+        field.allow_narrow_store
+    } else {
+        field.allow_narrow_access
+    };
+    if narrow {
         if size <= field.max_access_width
             && is_power_of_two(size)
-            && offset >= field.offset
-            && offset + size <= field.offset + field.span
+            && offset >= field_offset
+            && offset + size <= field_offset + field.span
         {
             return true;
         }
-    } else if offset == field.offset && size == field.max_access_width {
+    } else if offset == field_offset && size == field.max_access_width {
         return true;
     }
     access_type == AccessType::Read
-        && field.extra_read_width_at_start > 0
-        && size == field.extra_read_width_at_start
         && is_power_of_two(size)
-        && offset == field.offset
+        && field.extra_read_widths_at_start & size != 0
+        && offset == field_offset
 }
 
+/// Whether a field of `descriptor` admits the access. `sign_extending` says that it is a load whose
+/// result is sign-extended from `size` bytes.
 fn is_valid_struct_access(
     descriptor: &EbpfStructDescriptor,
     offset: i32,
     size: i32,
     access_type: AccessType,
+    sign_extending: bool,
 ) -> bool {
     if descriptor.fields.is_empty()
         || size <= 0
@@ -86,7 +109,7 @@ fn is_valid_struct_access(
     descriptor
         .fields
         .iter()
-        .any(|field| field_allows_access(field, offset, size, access_type))
+        .any(|field| field_allows_access(field, offset, size, access_type, sign_extending))
 }
 
 fn write_may_touch_readonly_field(
@@ -104,13 +127,58 @@ fn write_may_touch_readonly_field(
                 registry,
             )
             && values.intersect(
-                &lt(
-                    lb.clone(),
-                    LinearExpression::from((field.offset + field.span) as i64),
-                ),
+                &lt(lb.clone(), LinearExpression::from(field_end(field) as i64)),
                 registry,
             )
     })
+}
+
+/// The types that `reg` may have in any of `states`.
+fn types_over(states: &[&EbpfDomain], reg: &Reg, registry: &mut VariableRegistry) -> TypeSet {
+    states.iter().fold(TypeSet::empty(), |types, state| {
+        state
+            .state
+            .enumerate_types(reg, registry)
+            .into_iter()
+            .fold(types, |types, te| types.union(TypeSet::singleton(te)))
+    })
+}
+
+/// The base register of an instruction that accesses memory through one, if it is such an
+/// instruction.
+fn memory_base(ins: &Instruction) -> Option<Reg> {
+    match ins {
+        Instruction::Mem(mem) => Some(mem.access.basereg),
+        Instruction::Atomic(atomic) => Some(atomic.access.basereg),
+        _ => None,
+    }
+}
+
+/// Check what an instruction needs over all the states in which it may run, which no assertion on
+/// one state can show. `states` are the pre-states of all the copies of the instruction.
+pub fn ebpf_domain_check_instruction(
+    states: &[&EbpfDomain],
+    ins: &Instruction,
+    ctx: &DomainContext,
+    registry: &mut VariableRegistry,
+) -> Option<VerificationError> {
+    // A runtime that lowers context and socket fields per instruction (see
+    // EbpfPlatform::runs_ctx_access_as_written) lowers each load or store once, whatever state it
+    // runs in. So a base that is such a structure in one state must be the same kind of pointer in
+    // all of them. ValidAccess accepts each possible type of a base on its own, and sees one state
+    // of one copy.
+    if !ctx.program_info.rewrites_ctx_access() {
+        return None;
+    }
+    let base = memory_base(ins)?;
+    let lowered = TypeSet::of(&[TypeEncoding::TCtx, TypeEncoding::TSocket]);
+    let base_types = types_over(states, &base, registry);
+    if base_types.intersect(lowered).is_empty() || base_types.is_singleton() {
+        return None;
+    }
+    Some(VerificationError::new(format!(
+        "Same instruction cannot be used with base pointers of types {base_types}"
+    )))
 }
 
 pub fn ebpf_domain_check(
@@ -152,6 +220,7 @@ impl<'a> EbpfChecker<'a> {
             Assertion::BoundedLoopCount(a) => self.check_bounded_loop_count(a),
             Assertion::Comparable(a) => self.check_comparable(a),
             Assertion::FuncConstraint(a) => self.check_func_constraint(a),
+            Assertion::NonNull(a) => self.check_non_null(a),
             Assertion::ValidDivisor(a) => self.check_valid_divisor(a),
             Assertion::TypeConstraint(a) => self.check_type_constraint(a),
             Assertion::ValidAccess(a) => self.check_valid_access(a),
@@ -159,6 +228,8 @@ impl<'a> EbpfChecker<'a> {
             Assertion::ValidMapKeyValue(a) => self.check_valid_map_key_value(a),
             Assertion::ValidSize(a) => self.check_valid_size(a),
             Assertion::ValidArgZero(a) => self.check_valid_arg_zero(a),
+            Assertion::ValidArgNonNull(a) => self.check_valid_arg_non_null(a),
+            Assertion::ValidReturnValue(a) => self.check_valid_return_value(a),
             Assertion::ValidMapType(a) => self.check_valid_map_type(a),
             Assertion::ValidStore(a) => self.check_valid_store(a),
             Assertion::ZeroCtxOffset(a) => self.check_zero_ctx_offset(a),
@@ -191,6 +262,64 @@ impl<'a> EbpfChecker<'a> {
             self.throw_fail(msg)
         } else {
             Ok(())
+        }
+    }
+
+    /// Whether the pointer in the register is proved not to be null.
+    fn non_null(reg: &RegPack) -> LinearConstraint {
+        gt(
+            LinearExpression::from(reg.uvalue),
+            LinearExpression::from(0),
+        )
+    }
+
+    /// Map memory may be read or written only as the map lets the program (see `EbpfMapAccess`).
+    fn require_shared_access(
+        &mut self,
+        reg: &RegPack,
+        access_type: AccessType,
+    ) -> Result<(), VerificationError> {
+        let access = LinearExpression::from(reg.shared_access);
+        let zero = LinearExpression::from(0);
+        match access_type {
+            AccessType::Compare => Ok(()),
+            AccessType::Read => {
+                self.require_value(leq(access, zero), "Shared memory is write-only")
+            }
+            AccessType::Write => {
+                self.require_value(geq(access, zero), "Shared memory is read-only")
+            }
+        }
+    }
+
+    /// A null pointer access is only valid with zero width.
+    fn require_zero_width(&mut self, width: &Value) -> Result<(), VerificationError> {
+        const MESSAGE: &str = "Non-zero access size with null pointer";
+        match width {
+            Value::Imm(imm) if imm.v != 0 => self.throw_fail(MESSAGE),
+            Value::Imm(_) => Ok(()),
+            Value::Reg(reg) => {
+                let width_svalue = reg_pack(reg, self.registry).svalue;
+                self.require_value(
+                    expr_eq(
+                        LinearExpression::from(width_svalue),
+                        LinearExpression::from(0),
+                    ),
+                    MESSAGE,
+                )
+            }
+        }
+    }
+
+    /// A nullable pointer (e.g. an unchecked map lookup result) keeps its pointer type,
+    /// so null is ruled out by value. Where null is admitted, a pointer that may be null
+    /// is held to the same rule as a literal null: the access width must be zero.
+    fn require_non_null_or_zero_width(&mut self, s: &ValidAccess) -> Result<(), VerificationError> {
+        let non_null = Self::non_null(&reg_pack(&s.reg, self.registry));
+        if s.or_null && !self.dom.state.values.entail(&non_null, self.registry) {
+            self.require_zero_width(&s.width)
+        } else {
+            self.require_value(non_null, "Possible null access")
         }
     }
 
@@ -277,32 +406,8 @@ impl<'a> EbpfChecker<'a> {
         if field_width <= 0 {
             return self.throw_fail("Cannot write to context with unexpected pointer-field layout");
         }
-        let packet_pointer_fields = [
-            EbpfStructFieldDescriptor {
-                offset: desc.data,
-                span: field_width,
-                permission: EbpfStructFieldPermission::ReadOnly,
-                max_access_width: field_width,
-                allow_narrow_access: false,
-                extra_read_width_at_start: 0,
-            },
-            EbpfStructFieldDescriptor {
-                offset: desc.end,
-                span: field_width,
-                permission: EbpfStructFieldPermission::ReadOnly,
-                max_access_width: field_width,
-                allow_narrow_access: false,
-                extra_read_width_at_start: 0,
-            },
-            EbpfStructFieldDescriptor {
-                offset: desc.meta,
-                span: field_width,
-                permission: EbpfStructFieldPermission::ReadOnly,
-                max_access_width: field_width,
-                allow_narrow_access: false,
-                extra_read_width_at_start: 0,
-            },
-        ];
+        let packet_pointer_fields = [desc.data, desc.end, desc.meta]
+            .map(|offset| EbpfStructFieldDescriptor::exact(offset, field_width));
         if write_may_touch_readonly_field(
             &self.dom.state.values,
             self.registry,
@@ -319,25 +424,47 @@ impl<'a> EbpfChecker<'a> {
         &mut self,
         lb: LinearExpression,
         ub: LinearExpression,
-        packet_size: Option<Variable>,
+        is_comparison_check: bool,
     ) -> Result<(), VerificationError> {
         let meta_offset = self.registry.meta_offset();
         self.require_value(
             geq(lb.clone(), LinearExpression::from(meta_offset)),
             "Lower bound must be at least meta_offset",
         )?;
-        if let Some(ps) = packet_size {
-            self.require_value(
-                leq(ub, LinearExpression::from(ps)),
+        let packet_size = LinearExpression::from(self.registry.packet_size());
+        if !is_comparison_check {
+            return self.require_value(
+                leq(ub, packet_size),
                 "Upper bound must be at most packet_size",
-            )
-        } else {
-            let max_packet = self.ctx.runtime().max_packet_size;
-            self.require_value(
-                leq(ub, LinearExpression::from(max_packet as i64)),
-                &format!("Upper bound must be at most {max_packet}"),
-            )
+            );
         }
+        // Pointer-comparison checks (width == 0) may legitimately reach past the runtime
+        // packet_size, as `data + 14 > data_end` does. Such an operand must stay within
+        // max_packet_size of data so that its address cannot wrap around. An operand provably
+        // inside the packet (data_end itself, or a pointer already checked against it) is a real
+        // address in the packet buffer and cannot wrap, whatever the packet's length, which
+        // max_packet_size does not bound (see do_load_ctx).
+        if self
+            .dom
+            .state
+            .values
+            .entail(&leq(ub.clone(), packet_size), self.registry)
+        {
+            return Ok(());
+        }
+        let max_packet = self.ctx.runtime().max_packet_size;
+        self.require_value(
+            leq(ub, LinearExpression::from(max_packet as i64)),
+            &format!("Upper bound must be at most {max_packet}"),
+        )
+    }
+
+    /// Whether the program may write to the packet, which its type decides.
+    fn require_packet_access(&self, access_type: AccessType) -> Result<(), VerificationError> {
+        if access_type == AccessType::Write && !self.ctx.program_info.program_type.packet_writable {
+            return self.throw_fail("Packet is read-only");
+        }
+        Ok(())
     }
 
     fn check_access_shared(
@@ -376,18 +503,37 @@ impl<'a> EbpfChecker<'a> {
         }
     }
 
+    fn check_non_null(&mut self, s: &NonNull) -> Result<(), VerificationError> {
+        // Numbers and pointers to the singleton regions need no null check. Stack and packet
+        // pointers are never null; the context pointer may be null at entry, but it is never
+        // dereferenced then (see the TCtx case of check_valid_access). Any other pointer is null
+        // unless uvalue > 0 has been established, the same fact a dereference requires.
+        if self
+            .dom
+            .state
+            .types
+            .is_in_group(&s.reg, TS_NUM.union(TS_SINGLETON_PTR), self.registry)
+        {
+            return Ok(());
+        }
+        let r = reg_pack(&s.reg, self.registry);
+        self.require_value(
+            Self::non_null(&r),
+            "Pointer arithmetic on a possibly null pointer",
+        )
+    }
+
     fn check_bounded_loop_count(&mut self, s: &BoundedLoopCount) -> Result<(), VerificationError> {
         // s.name is a Label, we need string representation for variable lookup
         let counter_name = s.name.to_string();
         let counter = self.registry.loop_counter(&counter_name);
 
-        // BoundedLoopCount::LIMIT is hardcoded in syntax.rs as constant
         self.require_value(
             leq(
                 LinearExpression::from(counter),
-                LinearExpression::from(BoundedLoopCount::LIMIT as i64),
+                LinearExpression::from(s.limit as i64),
             ),
-            "Loop counter is too large",
+            "Loop counter is too large (max_loop_iterations)",
         )
     }
 
@@ -412,6 +558,7 @@ impl<'a> EbpfChecker<'a> {
                 width: Value::Imm(Imm { v: 0 }),
                 or_null: false,
                 access_type: AccessType::Compare,
+                sign_extending: false,
             };
             self.check_valid_access(&va1)?;
             let va2 = ValidAccess {
@@ -421,15 +568,26 @@ impl<'a> EbpfChecker<'a> {
                 width: Value::Imm(Imm { v: 0 }),
                 or_null: false,
                 access_type: AccessType::Compare,
+                sign_extending: false,
             };
             self.check_valid_access(&va2)?;
             Ok(())
-        } else {
+        } else if s.or_r2_is_number {
             // _Maybe_ different types, so r2 must be a number.
             self.require_type_is(
                 &s.r2,
                 T_NUM,
                 "Cannot subtract pointers to different regions",
+            )
+        } else {
+            // _Maybe_ different types. A pointer compared with a number is a null check, so the
+            // number must be exactly zero: any other value would be compared with an address.
+            const MESSAGE: &str = "Cannot compare values of different types";
+            self.require_type_is(&s.r2, T_NUM, MESSAGE)?;
+            let r2 = reg_pack(&s.r2, self.registry);
+            self.require_value(
+                expr_eq(LinearExpression::from(r2.svalue), LinearExpression::from(0)),
+                MESSAGE,
             )
         }
     }
@@ -453,6 +611,19 @@ impl<'a> EbpfChecker<'a> {
             }
             // Check sub assertions for call arguments
             let call = make_call(imm, self.ctx.platform);
+            // The id was unknown to check_instruction_feature_support, so apply its gate here: an
+            // unsupported call has an empty contract and would produce no preconditions below.
+            if !call.is_supported {
+                return self.throw_fail(&call.unsupported_reason);
+            }
+            // Likewise the limit on the stack that a tail call may leave to its callers, which the
+            // CFG builder applies to a call whose helper is named in the instruction.
+            if call.contract.is_tail_call
+                && let Some(violation) =
+                    tail_call_stack_violation(s.call_stack_depth, self.ctx.runtime())
+            {
+                return self.throw_fail(&violation);
+            }
             let sub_assertions = get_assertions(
                 &Instruction::Call(call),
                 self.ctx.program_info,
@@ -474,17 +645,20 @@ impl<'a> EbpfChecker<'a> {
     }
 
     fn check_valid_divisor(&mut self, s: &ValidDivisor) -> Result<(), VerificationError> {
-        let reg_var = reg_type(&s.reg, self.registry);
-        if !self.dom.state.types.implies_superset(
-            reg_var,
-            TS_POINTER,
-            reg_var,
-            TypeSet::singleton(T_NUM),
-        ) {
-            return self.throw_fail("Only numbers can be used as divisors");
-        }
+        let divisor = match s.divisor {
+            Value::Imm(imm) => {
+                // As for a register below, a 32-bit division divides by the immediate's low half.
+                let divisor = if s.is64 { imm.v } else { imm.v & 0xffff_ffff };
+                if !self.ctx.runtime().allow_division_by_zero && divisor == 0 {
+                    return self.throw_fail("Possible division by zero");
+                }
+                return Ok(());
+            }
+            // The divisor's type is checked by the TypeConstraint emitted alongside this assertion.
+            Value::Reg(reg) => reg,
+        };
         if !self.ctx.runtime().allow_division_by_zero {
-            let r = reg_pack(&s.reg, self.registry);
+            let r = reg_pack(&divisor, self.registry);
             if s.is64 {
                 // Entailment, not an interval test: it first projects the same
                 // interval, then falls back to asking whether the relational
@@ -553,6 +727,49 @@ impl<'a> EbpfChecker<'a> {
         (lb, ub)
     }
 
+    /// Require the access to be one that a field of `layout` admits, which takes a known offset and
+    /// width. `subject` and `name` are what the messages call the structure.
+    fn check_struct_access(
+        &self,
+        s: &ValidAccess,
+        lb: &LinearExpression,
+        layout: &EbpfStructDescriptor,
+        subject: &str,
+        name: &str,
+    ) -> Result<(), VerificationError> {
+        let Value::Imm(width) = s.width else {
+            return self.throw_fail(&format!("{subject} access size must be constant"));
+        };
+        let offset = self.dom.state.values.eval_interval(lb, self.registry);
+        let Some(exact_offset) = offset
+            .singleton()
+            .filter(|n| n.fits_cast_to(32))
+            .and_then(|n| n.to_i64())
+        else {
+            return self.throw_fail(&format!("{subject} access offset must be precise"));
+        };
+        if !is_valid_struct_access(
+            layout,
+            exact_offset as i32,
+            width.v as i32,
+            s.access_type,
+            s.sign_extending,
+        ) {
+            return self.throw_fail(&format!("Invalid {name} access"));
+        }
+        Ok(())
+    }
+
+    fn require_zero_ctx_offset(&mut self, r: &RegPack) -> Result<(), VerificationError> {
+        self.require_value(
+            expr_eq(
+                LinearExpression::from(r.ctx_offset),
+                LinearExpression::from(0),
+            ),
+            "Nonzero context offset",
+        )
+    }
+
     fn check_valid_access(&mut self, s: &ValidAccess) -> Result<(), VerificationError> {
         let is_comparison_check = s.width == Value::Imm(Imm { v: 0 });
 
@@ -561,12 +778,8 @@ impl<'a> EbpfChecker<'a> {
             match type_enc {
                 TypeEncoding::TPacket => {
                     let (lb, ub) = self.lb_ub_access_pair(s, r.packet_offset);
-                    let packet_size = if is_comparison_check {
-                        None
-                    } else {
-                        Some(self.registry.packet_size())
-                    };
-                    self.check_access_packet(lb, ub, packet_size)?;
+                    self.check_access_packet(lb, ub, is_comparison_check)?;
+                    self.require_packet_access(s.access_type)?;
                 }
                 TypeEncoding::TStack => {
                     let (lb, ub) = self.lb_ub_access_pair(s, r.stack_offset);
@@ -599,20 +812,54 @@ impl<'a> EbpfChecker<'a> {
                     }
                 }
                 TypeEncoding::TCtx => {
+                    let rewrites_access =
+                        !is_comparison_check && self.ctx.program_info.rewrites_ctx_access();
+                    if rewrites_access {
+                        // Linux rewrites a context access according to its instruction
+                        // offset alone. A shifted base would select a different runtime
+                        // field than the total offset used by our abstract transformer.
+                        self.require_zero_ctx_offset(&r)?;
+                        // The rewrite also needs the base to be the context in every state in which
+                        // the instruction runs. One state cannot show that: see
+                        // ebpf_domain_check_instruction().
+                    }
                     let (lb, ub) = self.lb_ub_access_pair(s, r.ctx_offset);
                     if s.access_type == AccessType::Write {
                         self.check_ctx_write_not_pointer_field(&lb, &ub)?;
                     }
-                    self.check_access_context(lb, ub)?;
+                    self.check_access_context(lb.clone(), ub)?;
+                    let program_type = &self.ctx.program_info.program_type;
+                    // Being in bounds does not make a store safe when the context is live kernel
+                    // state (the pt_regs of a probed function, the saved arguments of a traced one).
+                    if s.access_type == AccessType::Write && !program_type.ctx_writable {
+                        return self.throw_fail("Context is read-only");
+                    }
+                    // Where the runtime rewrites a context access by the field it names, being in
+                    // bounds is not enough: what executes is an access to whatever backs that field,
+                    // of the width the runtime chooses. So the access must be one that a field of
+                    // the layout admits, which takes a known offset and width.
+                    if let Some(layout) = program_type.ctx_layout {
+                        if !is_comparison_check {
+                            self.check_struct_access(s, &lb, layout, "Context", "context")?;
+                        }
+                    } else if rewrites_access {
+                        // Such a runtime does not run the access as written, and without a layout
+                        // nothing says what it runs instead: the bounds above describe memory that
+                        // the context is not.
+                        return self.throw_fail("Context layout is unavailable");
+                    }
+                    // TCtx: no null test. The entry state admits a null context (see
+                    // EbpfDomain::setup_entry), but the access is still sound under the runtime
+                    // contract: a program is started without a context only if it accesses none of
+                    // it (Linux refuses the run unless ctx_size_in >= max_ctx_offset), so an access
+                    // here never executes with a null base.
                 }
                 TypeEncoding::TShared => {
                     let (lb, ub) = self.lb_ub_access_pair(s, r.shared_offset);
                     self.check_access_shared(lb, ub, r.shared_region_size)?;
-                    if !is_comparison_check && !s.or_null {
-                        self.require_value(
-                            lt(LinearExpression::from(0), LinearExpression::from(r.uvalue)),
-                            "Possible null access",
-                        )?;
+                    self.require_shared_access(&r, s.access_type)?;
+                    if !is_comparison_check {
+                        self.require_non_null_or_zero_width(s)?;
                     }
                 }
                 TypeEncoding::TNum => {
@@ -625,25 +872,7 @@ impl<'a> EbpfChecker<'a> {
                                 ),
                                 "Non-null number",
                             )?;
-                            // A null pointer access is only valid with zero width.
-                            match s.width {
-                                Value::Imm(imm) => {
-                                    if imm.v != 0 {
-                                        return self
-                                            .throw_fail("Non-zero access size with null pointer");
-                                    }
-                                }
-                                Value::Reg(reg) => {
-                                    let width_svalue = reg_pack(&reg, self.registry).svalue;
-                                    self.require_value(
-                                        expr_eq(
-                                            LinearExpression::from(width_svalue),
-                                            LinearExpression::from(0),
-                                        ),
-                                        "Non-zero access size with null pointer",
-                                    )?;
-                                }
-                            }
+                            self.require_zero_width(&s.width)?;
                         } else {
                             return self.throw_fail("Only pointers can be dereferenced");
                         }
@@ -674,32 +903,8 @@ impl<'a> EbpfChecker<'a> {
                         if s.access_type == AccessType::Write {
                             return self.throw_fail("Socket memory is read-only");
                         }
-                        let Value::Imm(width_imm) = s.width else {
-                            return self.throw_fail("Socket access size must be constant");
-                        };
-                        let offset = self.dom.state.values.eval_interval(&lb, self.registry);
-                        let Some(exact_offset) = offset
-                            .singleton()
-                            .filter(|n| n.fits_cast_to(32))
-                            .and_then(|n| n.to_i64())
-                        else {
-                            return self.throw_fail("Socket access offset must be precise");
-                        };
-                        let width = width_imm.v as i32;
-                        if !is_valid_struct_access(
-                            socket_layout,
-                            exact_offset as i32,
-                            width,
-                            s.access_type,
-                        ) {
-                            return self.throw_fail("Invalid socket access");
-                        }
-                        if !s.or_null {
-                            self.require_value(
-                                lt(LinearExpression::from(0), LinearExpression::from(r.uvalue)),
-                                "Possible null access",
-                            )?;
-                        }
+                        self.check_struct_access(s, &lb, socket_layout, "Socket", "socket")?;
+                        self.require_non_null_or_zero_width(s)?;
                     }
                 }
                 TypeEncoding::TBtfId => {
@@ -710,11 +915,8 @@ impl<'a> EbpfChecker<'a> {
                 TypeEncoding::TAllocMem => {
                     let (lb, ub) = self.lb_ub_access_pair(s, r.alloc_mem_offset);
                     self.check_access_shared(lb, ub, r.alloc_mem_size)?;
-                    if !is_comparison_check && !s.or_null {
-                        self.require_value(
-                            lt(LinearExpression::from(0), LinearExpression::from(r.uvalue)),
-                            "Possible null access",
-                        )?;
+                    if !is_comparison_check {
+                        self.require_non_null_or_zero_width(s)?;
                     }
                 }
                 TypeEncoding::TFunc => {
@@ -730,10 +932,40 @@ impl<'a> EbpfChecker<'a> {
         Ok(())
     }
 
+    /// Join of max_entries over the array maps the fd register may name, or `None` if none of them is
+    /// an array. The key must be proved in range for every array map the register may hold, so a
+    /// single array in a mixed-type range is enough to require the check, and an unknown range
+    /// counts as an unbounded array.
+    fn array_map_max_entries(&mut self, map_fd_reg: &Reg) -> Option<Interval> {
+        let Some((start_fd, end_fd)) =
+            self.dom
+                .get_map_fd_range(map_fd_reg, self.ctx, self.registry)
+        else {
+            return Some(Interval::top());
+        };
+        let mut result: Option<Interval> = None;
+        for map_fd in start_fd..=end_fd {
+            let Some(map) = self.ctx.platform.get_map_descriptor(map_fd) else {
+                return Some(Interval::top());
+            };
+            if self.ctx.platform.get_map_type(map.map_type).is_array {
+                let max_entries = Interval::from_i64(i64::from(map.max_entries));
+                result = Some(match result {
+                    Some(joined) => &joined | &max_entries,
+                    None => max_entries,
+                });
+            }
+        }
+        result
+    }
+
     fn check_valid_map_key_value(&mut self, s: &ValidMapKeyValue) -> Result<(), VerificationError> {
-        let fd_type = self
-            .dom
-            .get_map_type(&s.map_fd_reg, self.ctx, self.registry);
+        // In strict mode, an array-map key must be a known in-range index.
+        let array_max_entries = if self.ctx.runtime().strict {
+            self.array_map_max_entries(&s.map_fd_reg)
+        } else {
+            None
+        };
 
         let access_reg = reg_pack(&s.access_reg, self.registry);
         let width: i64 = if s.key {
@@ -761,6 +993,13 @@ impl<'a> EbpfChecker<'a> {
         for access_reg_type in self.dom.state.enumerate_types(&s.access_reg, self.registry) {
             match access_reg_type {
                 TypeEncoding::TStack => {
+                    // The helper reads or writes all `width` bytes through the pointer, so the whole
+                    // range must lie inside the stack, with the same floor and ceiling as a direct
+                    // dereference. all_num_width() alone is not enough: it clips the range to the
+                    // stack before testing it.
+                    let lb = LinearExpression::from(access_reg.stack_offset);
+                    let ub = lb.clone() + LinearExpression::from(width);
+                    self.check_access_stack(lb, ub)?;
                     let offset = self
                         .dom
                         .state
@@ -791,56 +1030,28 @@ impl<'a> EbpfChecker<'a> {
                                 "Illegal map update with a non-numerical value [{lb_s}-{ub_s})"
                             ),
                         )?;
-                    } else if self.ctx.runtime().strict
-                        && let Some(fd) = fd_type
-                    {
-                        let map_type = self.ctx.platform.get_map_type(fd);
-                        if map_type.is_array {
-                            let key_ptr = access_reg.stack_offset;
-                            let offset_num = self
-                                .dom
-                                .state
-                                .values
-                                .eval_interval_var(key_ptr, self.registry)
-                                .singleton()
-                                .cloned();
-                            match offset_num {
-                                None => {
-                                    return self.throw_fail("Pointer must be a singleton");
-                                }
-                                Some(ref offset_val) if s.key => {
-                                    let key_value = self.registry.cell_var(
-                                        DataKind::Svalues,
-                                        offset_val,
-                                        &Number::from(size_of::<u32>() as i64),
-                                    );
-                                    if let Some(max_entries) = self
-                                        .dom
-                                        .get_map_max_entries(&s.map_fd_reg, self.ctx, self.registry)
-                                        .lb()
-                                        .number()
-                                        .cloned()
-                                    {
-                                        self.require_value(
-                                            lt(
-                                                LinearExpression::from(key_value),
-                                                LinearExpression::from(max_entries),
-                                            ),
-                                            "Array index overflow",
-                                        )?;
-                                    } else {
-                                        return self.throw_fail("Max entries is not finite");
-                                    }
-                                    self.require_value(
-                                        geq(
-                                            LinearExpression::from(key_value),
-                                            LinearExpression::from(0),
-                                        ),
-                                        "Array index underflow",
-                                    )?;
-                                }
-                                _ => {}
-                            }
+                    } else if let Some(array_max_entries) = &array_max_entries {
+                        let Some(offset_val) = offset.singleton().cloned() else {
+                            return self.throw_fail("Pointer must be a singleton");
+                        };
+                        if s.key {
+                            // Look up the value pointed to by the key pointer.
+                            let key_value = LinearExpression::from(self.registry.cell_var(
+                                DataKind::Svalues,
+                                &offset_val,
+                                &Number::from(size_of::<u32>() as i64),
+                            ));
+                            let Some(max_entries) = array_max_entries.lb().number().cloned() else {
+                                return self.throw_fail("Max entries is not finite");
+                            };
+                            self.require_value(
+                                lt(key_value.clone(), LinearExpression::from(max_entries)),
+                                "Array index overflow",
+                            )?;
+                            self.require_value(
+                                geq(key_value, LinearExpression::from(0)),
+                                "Array index underflow",
+                            )?;
                         }
                     }
                 }
@@ -851,20 +1062,25 @@ impl<'a> EbpfChecker<'a> {
                     // bound the upper edge by the runtime packet_size — same
                     // as ValidAccess's T_PACKET dereference path. Using
                     // max_packet_size here was unsoundly loose (upstream #1099).
-                    let packet_size = self.registry.packet_size();
-                    self.check_access_packet(lb, ub, Some(packet_size))?;
+                    self.check_access_packet(lb, ub, false)?;
+                    self.require_packet_access(s.access_type)?;
+                    if array_max_entries.is_some() && s.key {
+                        // Packet contents are not tracked, so the index cannot be bounded.
+                        return self.throw_fail("Array index must be on the stack");
+                    }
                 }
                 TypeEncoding::TShared => {
                     let lb = LinearExpression::from(access_reg.shared_offset);
                     let ub = lb.clone() + LinearExpression::from(width);
                     self.check_access_shared(lb, ub, access_reg.shared_region_size)?;
-                    self.require_value(
-                        lt(
-                            LinearExpression::from(0),
-                            LinearExpression::from(access_reg.uvalue),
-                        ),
-                        "Possible null access",
-                    )?;
+                    self.require_value(Self::non_null(&access_reg), "Possible null access")?;
+                    // Shared memory is zero-initialized when created, so it may be read and written
+                    // as the map allows.
+                    self.require_shared_access(&access_reg, s.access_type)?;
+                    if array_max_entries.is_some() && s.key {
+                        // Shared memory contents are not tracked, so the index cannot be bounded.
+                        return self.throw_fail("Array index must be on the stack");
+                    }
                 }
                 _ => {
                     return self
@@ -883,30 +1099,76 @@ impl<'a> EbpfChecker<'a> {
         )
     }
 
+    fn check_valid_arg_non_null(&mut self, s: &ValidArgNonNull) -> Result<(), VerificationError> {
+        let r = reg_pack(&s.reg, self.registry);
+        self.require_value(Self::non_null(&r), "Possible null argument")
+    }
+
+    fn check_valid_return_value(&mut self, s: &ValidReturnValue) -> Result<(), VerificationError> {
+        const MESSAGE: &str = "Invalid return value for the program type";
+        // The whole register is held to the range, whichever part of it the runtime reads.
+        let value = LinearExpression::from(reg_pack(&R0_RETURN_VALUE, self.registry).svalue);
+        self.require_value(
+            geq(value.clone(), LinearExpression::from(i64::from(s.min))),
+            MESSAGE,
+        )?;
+        self.require_value(
+            leq(value, LinearExpression::from(i64::from(s.max))),
+            MESSAGE,
+        )
+    }
+
     fn check_valid_map_type(&mut self, s: &ValidMapType) -> Result<(), VerificationError> {
         if self.dom.state.is_bottom() {
             return Ok(());
         }
-        let map_type = match self
-            .dom
-            .get_map_type(&s.map_fd_reg, self.ctx, self.registry)
-        {
-            // Map type 0 (UNSPEC) is treated as "unknown" — accept silently to avoid
-            // false positives from incomplete ELF metadata.
-            Some(t) if t != 0 => t,
-            _ => return Ok(()),
+        // The register may refer to any map in its fd range, so every one of them must be allowed;
+        // an unknown range cannot be proven compatible.
+        let Some((start_fd, end_fd)) =
+            self.dom
+                .get_map_fd_range(&s.map_fd_reg, self.ctx, self.registry)
+        else {
+            let max_maps = self.ctx.runtime().max_map_fd_range;
+            let map_fd = reg_pack(&s.map_fd_reg, self.registry).map_fd;
+            let span = self
+                .dom
+                .state
+                .values
+                .eval_interval_var(map_fd, self.registry)
+                .finite_size();
+            if span.is_some_and(|span| span >= Number::from(i64::from(max_maps))) {
+                return self.throw_fail(&format!(
+                    "map fd range exceeds {max_maps} maps (max_map_fd_range) for {}",
+                    s.helper_name
+                ));
+            }
+            return self.throw_fail(&format!("map type is not known for {}", s.helper_name));
         };
-        if map_type >= 64 {
-            return self.throw_fail(&format!(
-                "map type {map_type} is out of supported range for {}",
-                s.helper_name
-            ));
-        }
-        if s.allowed_map_types & (1u64 << map_type) == 0 {
-            return self.throw_fail(&format!(
-                "map type {map_type} is not allowed for {}",
-                s.helper_name
-            ));
+        for map_fd in start_fd..=end_fd {
+            let Some(map) = self.ctx.platform.get_map_descriptor(map_fd) else {
+                return self.throw_fail(&format!("map type is not known for {}", s.helper_name));
+            };
+            if s.modifies_map && map.program_access == EbpfMapAccess::ReadOnly {
+                return self.throw_fail(&format!("Map is read-only for {}", s.helper_name));
+            }
+            let map_type = map.map_type;
+            // Map type 0 (UNSPEC) means the ELF metadata did not say; allow it rather than reject
+            // every such program.
+            if s.allowed_map_types == 0 || map_type == 0 {
+                continue;
+            }
+            if map_type >= 64 {
+                return self.throw_fail(&format!(
+                    "map type {map_type} is out of supported range for {}",
+                    s.helper_name
+                ));
+            }
+            if s.allowed_map_types & (1u64 << map_type) == 0 {
+                return self.throw_fail(&format!(
+                    "map type {map_type} is not allowed for {}",
+                    s.helper_name
+                ));
+            }
         }
         Ok(())
     }
@@ -934,7 +1196,7 @@ impl<'a> EbpfChecker<'a> {
             .dom
             .state
             .values
-            .eval_interval_var(reg_pack(&s.reg, self.registry).uvalue, self.registry);
+            .eval_interval_var(reg_pack(&s.reg, self.registry).func_offset, self.registry);
         let Some(callback_label) = callback_interval.singleton().and_then(|n| n.to_i32()) else {
             return self.throw_fail("callback function pointer must be a singleton code address");
         };
@@ -976,23 +1238,20 @@ impl<'a> EbpfChecker<'a> {
 
     fn check_zero_ctx_offset(&mut self, s: &ZeroCtxOffset) -> Result<(), VerificationError> {
         let r = reg_pack(&s.reg, self.registry);
-        // The domain is not expressive enough to handle join of null and non-null ctx,
-        // since non-null ctx pointers are nonzero numbers.
-        if s.or_null
-            && self.dom.state.types.get_type(&s.reg, self.registry) == Some(TypeEncoding::TNum)
-            && self.dom.state.values.entail(
-                &expr_eq(LinearExpression::from(r.uvalue), LinearExpression::from(0)),
-                self.registry,
-            )
-        {
-            return Ok(());
+        // A kind variable is only meaningful on the paths where the register has that type:
+        // after a join of ctx and number, ctx_offset says nothing about the number paths and
+        // svalue nothing about the ctx paths. So, as in check_valid_access, every possible type is
+        // checked against its own variable rather than relying on ctx_offset alone.
+        for te in self.dom.state.enumerate_types(&s.reg, self.registry) {
+            match te {
+                TypeEncoding::TCtx => self.require_zero_ctx_offset(&r)?,
+                TypeEncoding::TNum if s.or_null => self.require_value(
+                    expr_eq(LinearExpression::from(r.svalue), LinearExpression::from(0)),
+                    "Non-null number",
+                )?,
+                _ => return self.throw_fail("Invalid type"),
+            }
         }
-        self.require_value(
-            expr_eq(
-                LinearExpression::from(r.ctx_offset),
-                LinearExpression::from(0),
-            ),
-            "Nonzero context offset",
-        )
+        Ok(())
     }
 }

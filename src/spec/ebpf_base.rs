@@ -19,6 +19,9 @@ pub enum EbpfReturnType {
     PtrToMemOrBtfIdOrNull = 9,
     PtrToBtfId = 10,
     PtrToMemOrBtfId = 11,
+    /// Like [`Self::IntegerOrNoReturnIfSucceed`], except that a failed call falls
+    /// through without writing r0.
+    VoidOrNoReturnIfSucceed = 12,
 }
 
 #[repr(u32)]
@@ -64,6 +67,12 @@ pub enum EbpfArgumentType {
     PtrToUninitMapValue = 31,
     ConstPtrToMap = 32,
     Unsupported = 33,
+    /// In/out memory: must have been initialized, and the helper may overwrite any
+    /// part of it.
+    PtrToReadWriteMem = 34,
+    /// Same as [`PtrToReadWriteMem`], except the pointer may be null when the
+    /// paired size is zero.
+    PtrToReadWriteMemOrNull = 35,
 }
 
 /// Describes how to access the layout in memory of the data (e.g. actual packet).

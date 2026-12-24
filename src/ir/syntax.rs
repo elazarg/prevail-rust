@@ -149,13 +149,18 @@ pub struct PseudoAddress {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PseudoAddressKind {
-    VariableAddr,  // src=3
-    CodeAddr,      // src=4
+    VariableAddr, // src=3
+    /// src=4; `imm` holds the label of the target, not the encoded relative offset.
+    CodeAddr,
     MapByIdx,      // src=5
     MapValueByIdx, // src=6
+    /// src=0 at an index in `ProgramInfo::extern_address_offsets`: an unknown number.
+    ExternAddr,
+    /// src=0 at an index in `ProgramInfo::func_address_offsets`: some function's address.
+    FuncAddr,
 }
 
-/// Load one of the currently-unsupported LDDW pseudo forms.
+/// Load one of the LDDW pseudo forms.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadPseudo {
     pub dst: Reg,
@@ -169,6 +174,16 @@ pub struct Condition {
     pub left: Reg,
     pub right: Value,
     pub is64: bool,
+}
+
+/// Whether a comparison may take a pointer operand. Only a 64-bit unsigned or equality comparison
+/// has an outcome determined by pointer offsets within one region, or by a pointer being null:
+/// a signed or 32-bit view of an address depends on where the region lies, which is unknown.
+pub fn admits_pointer_operands(cond: &Condition) -> bool {
+    match cond.op {
+        ConditionOp::SLT | ConditionOp::SLE | ConditionOp::SGT | ConditionOp::SGE => false,
+        _ => cond.is64,
+    }
 }
 
 /// Conditional or unconditional jump.
@@ -192,6 +207,7 @@ pub enum ArgSingleKind {
     MapFdPrograms,
     PtrToMapKey,
     PtrToMapValue,
+    PtrToWritableMapValue,
     PtrToCtx,
     PtrToStack,
     PtrToFunc,
@@ -218,8 +234,12 @@ pub struct ArgPair {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArgPairKind {
+    /// Read by the callee; contents are preserved.
     PtrToReadableMem,
+    /// Fully initialized by the callee; may be uninitialized before the call.
     PtrToWritableMem,
+    /// Read and possibly overwritten by the callee; must be initialized before the call.
+    PtrToReadWriteMem,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,8 +263,14 @@ pub struct CallContract {
     pub return_ptr_type: Option<TypeEncoding>,
     /// Whether the return pointer may be null.
     pub return_nullable: bool,
+    /// Whether the call may leave r0 unwritten (failed tail call).
+    pub return_void: bool,
+    /// Argument register the call returns unchanged, if any.
+    pub return_arg: Option<Reg>,
     pub is_map_lookup: bool,
     pub reallocate_packet: bool,
+    /// Whether the call, if it succeeds, replaces the calling function by another program.
+    pub is_tail_call: bool,
     /// Register holding allocation size (for T_ALLOC_MEM returns).
     pub alloc_size_reg: Option<Reg>,
     /// Bitmask of argument positions (bit i covers R(i+1), for i in 0..=4) that must be provably zero.
@@ -252,6 +278,8 @@ pub struct CallContract {
     /// Bitmask of platform-specific map types accepted by this helper (bit N set ⇒ map type N allowed).
     /// Zero means "any map type is accepted" — used for backwards compatibility with helpers that don't restrict.
     pub allowed_map_types: u64,
+    /// Whether the helper adds, replaces or removes elements of that map.
+    pub modifies_map: bool,
 }
 
 /// Static call to a helper / kfunc. The triple `(func, kind, module)` is the
@@ -300,6 +328,9 @@ pub struct CallLocal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Exit {
     pub stack_frame_prefix: Rc<str>,
+    /// Control returns here from a program reached by a tail call, not from this frame's own
+    /// code, so r0 holds that program's return value: some number.
+    pub after_tail_call: bool,
 }
 
 /// Experimental callx instruction.
@@ -426,13 +457,22 @@ pub struct Addable {
     pub num: Reg,
 }
 
-/// Check that a register contains a non-zero number (for division).
+/// Check that a pointer operand of arithmetic has been null-checked. A nullable
+/// pointer (map value, socket, allocated memory) records "may be null" only as 0 being a
+/// possible value; moving it would move that value along with the offset, after which
+/// neither a dereference nor a comparison with 0 can tell the null case apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NonNull {
+    pub reg: Reg,
+}
+
+/// Check that a divisor -- a register or an immediate -- is a non-zero number.
 ///
 /// `is64` is the width of the division that consumes it: a 32-bit division
-/// divides by the register's low half, so only those bytes have to be non-zero.
+/// divides by the divisor's low half, so only those bytes have to be non-zero.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidDivisor {
-    pub reg: Reg,
+    pub divisor: Value,
     pub is_signed: bool,
     pub is64: bool,
 }
@@ -454,6 +494,10 @@ pub struct ValidAccess {
     pub width: Value,
     pub or_null: bool,
     pub access_type: AccessType,
+    /// The access is a load that sign-extends what it reads. That is as valid as the plain load
+    /// wherever the load runs as written. Where the runtime rewrites the load (a field of the
+    /// context), the field decides.
+    pub sign_extending: bool,
 }
 
 /// Check that a map key/value is valid.
@@ -462,6 +506,8 @@ pub struct ValidMapKeyValue {
     pub access_reg: Reg,
     pub map_fd_reg: Reg,
     pub key: bool,
+    /// `Write` when the helper stores a map value there, `Read` otherwise.
+    pub access_type: AccessType,
 }
 
 /// Check that a store to memory is valid.
@@ -488,6 +534,8 @@ pub struct ValidCallbackTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FuncConstraint {
     pub reg: Reg,
+    /// Of the function making the call (1 for the entry function).
+    pub call_stack_depth: i32,
 }
 
 /// Check that context offset is zero.
@@ -501,10 +549,10 @@ pub struct ZeroCtxOffset {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundedLoopCount {
     pub name: Label,
-}
-
-impl BoundedLoopCount {
-    pub const LIMIT: i32 = 100000;
+    /// The most iterations the loop may make (`EbpfRuntimeConfig::max_loop_iterations`): checked
+    /// on arrival at the head against the count of earlier arrivals. A loop whose counter cannot
+    /// be proved to stay at or below it might not terminate, and is rejected.
+    pub limit: i32,
 }
 
 /// Check that a register value is provably zero (used to enforce kernel-required
@@ -514,13 +562,30 @@ pub struct ValidArgZero {
     pub reg: Reg,
 }
 
-/// Check that the map type backing a MAP_FD argument is in the helper's allowed set.
+/// Check that a pointer argument is provably non-null. Helper results such as a ringbuf
+/// record, a looked-up socket or an inner map are modeled as possibly null until the
+/// program tests them; a helper whose prototype requires the pointer must not get that case.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidArgNonNull {
+    pub reg: Reg,
+}
+
+/// Check that the map type backing a MAP_FD argument is in the helper's allowed set, and that the
+/// program may modify the map if the helper does.
 /// Encodes the function→map direction of the kernel's `check_map_func_compatibility`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidMapType {
     pub map_fd_reg: Reg,
     pub allowed_map_types: u64,
     pub helper_name: Rc<str>,
+    pub modifies_map: bool,
+}
+
+/// Check that the value returned by the program is provably one its program type may return.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidReturnValue {
+    pub min: i32,
+    pub max: i32,
 }
 
 /// Sum type of all assertion checks.
@@ -528,6 +593,7 @@ pub struct ValidMapType {
 pub enum Assertion {
     Comparable(Comparable),
     Addable(Addable),
+    NonNull(NonNull),
     ValidDivisor(ValidDivisor),
     ValidAccess(ValidAccess),
     ValidStore(ValidStore),
@@ -539,5 +605,7 @@ pub enum Assertion {
     ZeroCtxOffset(ZeroCtxOffset),
     BoundedLoopCount(BoundedLoopCount),
     ValidArgZero(ValidArgZero),
+    ValidArgNonNull(ValidArgNonNull),
     ValidMapType(ValidMapType),
+    ValidReturnValue(ValidReturnValue),
 }

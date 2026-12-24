@@ -229,6 +229,12 @@ impl Number {
 // Conversions
 // ---------------------------------------------------------------------------
 
+impl From<i128> for Number {
+    fn from(v: i128) -> Self {
+        Number(v)
+    }
+}
+
 impl From<i64> for Number {
     fn from(v: i64) -> Self {
         Number(v as i128)

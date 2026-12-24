@@ -121,10 +121,15 @@ impl AdaptGraph {
         } else {
             // self.succs.len() as VertId wraps to 0 at 65536 vertices, aliasing the
             // reserved zero vertex, and VertIter could no longer name the vertices
-            // past VertId::MAX. An eBPF program's variable count is orders of
-            // magnitude below that, so this is a documented invariant, not a
-            // reachable path.
-            debug_assert!(self.succs.len() < VertId::MAX as usize);
+            // past VertId::MAX. Reject before either can happen.
+            // (A hard check, not a debug assertion: termination checking adds a variable
+            // per inlined loop head, so the variable count is chosen by the program being
+            // verified.)
+            assert!(
+                self.succs.len() < VertId::MAX as usize,
+                "too many variables: the zone domain is limited to {} vertices",
+                VertId::MAX
+            );
             let v = self.succs.len() as VertId;
             self.is_free.push(false);
             self.succs.push(TreeSMap::default());

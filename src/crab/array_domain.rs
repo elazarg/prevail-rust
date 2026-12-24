@@ -572,17 +572,18 @@ impl ArrayDomain {
         offset: Variable,
         registry: &VariableRegistry,
     ) -> i32 {
-        let interval = inv.eval_interval_var(offset, registry);
-        let min_lb = interval.lb().number().and_then(|n| n.to_i64());
-        let max_ub = interval.ub().number().and_then(|n| n.to_i64());
-        match (min_lb, max_ub) {
-            (Some(lb), Some(ub)) if lb >= i32::MIN as i64 && ub <= i32::MAX as i64 => {
-                let lb = lb as i32;
-                let ub = ub as i32;
-                std::cmp::max(0, self.num_bytes.all_num_width(lb as usize) - (ub - lb))
-            }
-            _ => 0,
+        let range = inv.eval_interval_var(offset, registry);
+        // No byte outside the stack window is known to be a number, so an offset that may
+        // fall outside it has no numeric size. Bounding the offsets by the window (rather
+        // than by i32) also keeps ub - lb from overflowing when the bounds are more than
+        // 2^31 apart.
+        let window = Interval::from_i64_pair(0, self.total_stack_size() as i64);
+        if range.is_bottom() || !range.is_included_in(&window) {
+            return 0;
         }
+        let (lb, ub) = range.pair_number();
+        let (lb, ub) = (lb.narrow_to_i64() as i32, ub.narrow_to_i64() as i32);
+        std::cmp::max(0, self.num_bytes.all_num_width(lb as usize) - (ub - lb))
     }
 
     /// Mark bytes [lb, lb + width) as numerical.
@@ -676,7 +677,9 @@ impl ArrayDomain {
         let cell_offset = (byte_offset / cell_width as u64) * cell_width as u64;
         let var = registry.cell_var_int(DataKind::Svalues, cell_offset, cell_width);
         let interval = inv.eval_interval_var(var, registry);
-        let val = interval.singleton()?;
+        // Zone closure can pin a cell's svalue to a number outside the 64-bit range. Such a
+        // number has no byte representation: treat the byte as unknown.
+        let val = interval.singleton().filter(|val| val.fits_cast_to(64))?;
         let n = val.cast_to_unsigned_width(cell_width * 8).narrow_to_u64();
         let byte_index = (byte_offset % cell_width as u64) as u32;
         if big_endian {
@@ -1194,5 +1197,32 @@ mod tests {
                 .is_singleton(),
             "cell value must be forgotten when the write may overlap it"
         );
+    }
+
+    /// Both bounds of an offset may fit an i32 when their difference does not: ub - lb must not wrap
+    /// and report numeric bytes above a pointer about which nothing is known.
+    #[test]
+    fn numeric_size_of_an_offset_that_may_leave_the_stack_is_zero() {
+        let mut reg = VariableRegistry::new();
+        let mut stack = ArrayDomain::new(8);
+        stack.initialize_numbers(0, 8);
+        let offset = reg.reg(DataKind::StackOffsets, 6);
+        for (range, size) in [
+            (Interval::from_i64_pair(0, 8), 0),
+            (Interval::from_i64_pair(0, 4), 4),
+            (Interval::from_i64(4), 4),
+            (Interval::from_i64_pair(-2, i64::from(i32::MAX)), 0),
+            (Interval::from_i64_pair(-2, 8), 0),
+            (Interval::from_i64_pair(0, 16), 0),
+            (Interval::top(), 0),
+        ] {
+            let mut values = NumAbsDomain::top();
+            values.set(offset, &range, &reg);
+            assert_eq!(
+                stack.min_all_num_size(&values, offset, &reg),
+                size,
+                "{range}"
+            );
+        }
     }
 }

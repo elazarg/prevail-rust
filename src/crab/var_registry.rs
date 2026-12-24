@@ -28,7 +28,7 @@ struct VarMetadata {
 
 /// A factory that maps string names to [`Variable`] IDs.
 ///
-/// Construction pre-fills 184 default register-derived names. Additional names are
+/// Construction pre-fills 209 default register-derived names. Additional names are
 /// interned on demand via the various `make`/`reg`/`cell_var`/… methods.
 ///
 /// Unlike the C++ version this is **not** a thread-local singleton. Consumers pass
@@ -40,7 +40,7 @@ pub struct VariableRegistry {
 }
 
 /// The per-register data kinds used in the default variable list, in order.
-const DEFAULT_REG_KINDS: [DataKind; 15] = [
+const DEFAULT_REG_KINDS: [DataKind; 17] = [
     DataKind::Svalues,
     DataKind::Uvalues,
     DataKind::CtxOffsets,
@@ -56,12 +56,14 @@ const DEFAULT_REG_KINDS: [DataKind; 15] = [
     DataKind::BtfIdOffsets,
     DataKind::AllocMemOffsets,
     DataKind::AllocMemSizes,
+    DataKind::SharedAccesses,
+    DataKind::FuncOffsets,
 ];
 
 fn default_variables() -> (Vec<String>, Vec<VarMetadata>) {
-    // 12 registers (r0-r10 + r11 atomic scratch) × 15 kinds + 4 specials = 184
-    let mut names = Vec::with_capacity(184);
-    let mut metadata = Vec::with_capacity(184);
+    // 12 registers (r0-r10 + r11 atomic scratch) × 17 kinds + 5 specials = 209
+    let mut names = Vec::with_capacity(209);
+    let mut metadata = Vec::with_capacity(209);
     for i in 0..=11 {
         for &kind in &DEFAULT_REG_KINDS {
             names.push(format!("r{i}.{}", name_of(kind)));
@@ -85,8 +87,10 @@ fn default_variables() -> (Vec<String>, Vec<VarMetadata>) {
         is_min_only: true,
         ..VarMetadata::default()
     });
-    debug_assert_eq!(names.len(), 184);
-    debug_assert_eq!(metadata.len(), 184);
+    names.push("data_meta_offset".to_string());
+    metadata.push(VarMetadata::default());
+    debug_assert_eq!(names.len(), 209);
+    debug_assert_eq!(metadata.len(), 209);
     (names, metadata)
 }
 
@@ -217,6 +221,12 @@ impl VariableRegistry {
         self.make("meta_offset")
     }
 
+    /// The packet offset held by the context's `data_meta` field. It is at least
+    /// `meta_offset`, the lowest accessible offset, but need not equal it.
+    pub fn data_meta_offset(&mut self) -> Variable {
+        self.make("data_meta_offset")
+    }
+
     pub fn packet_size(&mut self) -> Variable {
         self.register(
             "packet_size",
@@ -254,7 +264,18 @@ impl VariableRegistry {
         self.metadata[v.id() as usize].is_stack_cell
     }
 
+    /// Whether `v` is a `shared_access`, which invariants show only where it is
+    /// not read-write.
+    pub fn is_shared_access(&self, v: Variable) -> bool {
+        self.metadata[v.id() as usize].kind == Some(DataKind::SharedAccesses)
+    }
+
     /// Whether only the lower bound of this variable is semantically meaningful.
+    ///
+    /// The numeric domain drops constant upper bounds on such variables. Relations
+    /// between them are kept, so the transfer functions must record only relations
+    /// that are true of the quantity itself; for `stack_numeric_size` see
+    /// `advance_stack_numeric_size` in the transformer.
     pub fn is_min_only(&self, v: Variable) -> bool {
         self.metadata[v.id() as usize].is_min_only
     }
@@ -299,21 +320,21 @@ mod tests {
     #[test]
     fn test_default_construction_size() {
         let reg = VariableRegistry::new();
-        assert_eq!(reg.names.len(), 184);
-        assert_eq!(reg.metadata.len(), 184);
+        assert_eq!(reg.names.len(), 209);
+        assert_eq!(reg.metadata.len(), 209);
     }
 
     #[test]
     fn test_default_first_and_last() {
         let reg = VariableRegistry::new();
         assert_eq!(reg.names[0], "r0.svalue");
-        assert_eq!(reg.names[183], "packet_size");
+        assert_eq!(reg.names[208], "data_meta_offset");
     }
 
     #[test]
     fn test_default_r0_kinds() {
         let reg = VariableRegistry::new();
-        let r0_names: Vec<&str> = reg.names[0..15].iter().map(|s| s.as_str()).collect();
+        let r0_names: Vec<&str> = reg.names[0..17].iter().map(|s| s.as_str()).collect();
         assert_eq!(
             r0_names,
             vec![
@@ -332,6 +353,8 @@ mod tests {
                 "r0.btf_id_offset",
                 "r0.alloc_mem_offset",
                 "r0.alloc_mem_size",
+                "r0.shared_access",
+                "r0.func_offset",
             ]
         );
     }
@@ -339,10 +362,11 @@ mod tests {
     #[test]
     fn test_default_trailer_names() {
         let reg = VariableRegistry::new();
-        assert_eq!(reg.names[180], "data_size");
-        assert_eq!(reg.names[181], "meta_size");
-        assert_eq!(reg.names[182], "meta_offset");
-        assert_eq!(reg.names[183], "packet_size");
+        assert_eq!(reg.names[204], "data_size");
+        assert_eq!(reg.names[205], "meta_size");
+        assert_eq!(reg.names[206], "meta_offset");
+        assert_eq!(reg.names[207], "packet_size");
+        assert_eq!(reg.names[208], "data_meta_offset");
     }
 
     #[test]
@@ -403,14 +427,14 @@ mod tests {
         let a = reg.make("r0.svalue");
         let b = reg.make("r0.svalue");
         assert_eq!(a, b);
-        assert_eq!(reg.names.len(), 184); // no new entries
+        assert_eq!(reg.names.len(), 209); // no new entries
     }
 
     #[test]
     fn test_make_new_name() {
         let mut reg = VariableRegistry::new();
         let v = reg.make("custom_var");
-        assert_eq!(v.id(), 184);
+        assert_eq!(v.id(), 209);
         assert_eq!(reg.name(v), "custom_var");
     }
 
@@ -420,7 +444,7 @@ mod tests {
         let v = reg.meta_offset();
         assert_eq!(reg.name(v), "meta_offset");
         // Should reuse the pre-existing entry.
-        assert_eq!(v.id(), 182);
+        assert_eq!(v.id(), 206);
     }
 
     #[test]
@@ -428,7 +452,7 @@ mod tests {
         let mut reg = VariableRegistry::new();
         let v = reg.packet_size();
         assert_eq!(reg.name(v), "packet_size");
-        assert_eq!(v.id(), 183);
+        assert_eq!(v.id(), 207);
     }
 
     #[test]
@@ -523,15 +547,15 @@ mod tests {
         assert_eq!(reg.metadata[0].kind, Some(DataKind::Svalues));
         assert!(!reg.metadata[0].is_stack_cell);
         assert!(!reg.metadata[0].is_min_only);
-        // r0.type → kind=Types (index 8 with 15 kinds per register)
+        // r0.type → kind=Types (index 8 with 17 kinds per register)
         assert_eq!(reg.metadata[8].kind, Some(DataKind::Types));
         // r0.stack_numeric_size → min_only (index 10)
         assert!(reg.metadata[10].is_min_only);
         // r0.alloc_mem_size → NOT min_only (index 14)
         assert!(!reg.metadata[14].is_min_only);
-        // packet_size → min_only, no kind (index 183)
-        assert!(reg.metadata[183].is_min_only);
-        assert_eq!(reg.metadata[183].kind, None);
+        // packet_size → min_only, no kind (index 207)
+        assert!(reg.metadata[207].is_min_only);
+        assert_eq!(reg.metadata[207].kind, None);
     }
 
     #[test]

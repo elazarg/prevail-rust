@@ -61,6 +61,10 @@ fn with_analysis<R>(
         section_prefixes: vec![],
         is_privileged: false,
         is_sleepable: false,
+        ctx_writable: true,
+        legacy_packet_access: true,
+        packet_writable: true,
+        ..Default::default()
     };
     let mut info = ProgramInfo {
         program_type,
@@ -84,6 +88,6 @@ fn with_analysis<R>(
         platform: &platform,
     };
     let mut registry = VariableRegistry::new();
-    let result = fwd_analyzer::analyze(&program, &ctx, &mut registry);
+    let result = fwd_analyzer::analyze(&program, &ctx, &mut registry).expect("analysis failed");
     inspect(result, &program, &info, &registry)
 }

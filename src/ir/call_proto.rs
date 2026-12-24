@@ -35,6 +35,10 @@ pub(crate) fn apply_return_type(
         EbpfReturnType::Integer
         | EbpfReturnType::PtrToMapValueOrNull
         | EbpfReturnType::IntegerOrNoReturnIfSucceed => ReturnTypeOutcome::Ok,
+        EbpfReturnType::VoidOrNoReturnIfSucceed => {
+            contract.return_void = true;
+            ReturnTypeOutcome::Ok
+        }
         EbpfReturnType::PtrToSockCommonOrNull
         | EbpfReturnType::PtrToSocketOrNull
         | EbpfReturnType::PtrToTcpSocketOrNull => {
@@ -75,6 +79,8 @@ pub(crate) enum ArgOutcome {
     /// Pointer arg was not followed by `ConstSize` / `ConstSizeOrZero`,
     /// or a bare `ConstSize` appeared without a preceding pointer.
     MismatchedSize,
+    /// The function takes a callback, whose body is not analyzed.
+    Callback,
 }
 
 /// Build the padded `[DontCare, a0, a1, a2, a3, a4, DontCare]` array used by
@@ -113,14 +119,38 @@ pub(crate) fn process_arg(
         | EbpfArgumentType::PtrToMap
         | EbpfArgumentType::ConstPtrToMap
         | EbpfArgumentType::PtrToMapOfPrograms
-        | EbpfArgumentType::PtrToMapKey
-        | EbpfArgumentType::PtrToMapValue
-        | EbpfArgumentType::PtrToUninitMapValue
         | EbpfArgumentType::PtrToStack
-        | EbpfArgumentType::PtrToCtx
-        | EbpfArgumentType::PtrToFunc => {
+        | EbpfArgumentType::PtrToCtx => {
             contract.singles.push(ArgSingle {
                 kind: arg_kind::to_arg_single_kind(arg).unwrap_or(ArgSingleKind::Anything),
+                or_null: false,
+                reg: Reg { v: i as u8 },
+            });
+            ArgOutcome::Single
+        }
+
+        // The function runs the code this argument points to. That code is not analyzed under the
+        // contract the function calls it with (argument types, return range, effect on the caller's
+        // state), so a call that passes one would run code that was never checked. Until callback
+        // bodies are analyzed, no such call is accepted, whatever the argument holds.
+        EbpfArgumentType::PtrToFunc => ArgOutcome::Callback,
+
+        // A key/value pointer is bounds-checked against the key/value size of the map passed in an
+        // earlier argument (ir::assertions emits ValidMapKeyValue against the last MAP_FD seen). A
+        // prototype with no such map gives nothing to check the pointer against, so the call is
+        // conservatively unsupported.
+        EbpfArgumentType::PtrToMapKey
+        | EbpfArgumentType::PtrToMapValue
+        | EbpfArgumentType::PtrToUninitMapValue => {
+            let has_map_fd = contract
+                .singles
+                .iter()
+                .any(|single| single.kind == ArgSingleKind::MapFd);
+            let Some(kind) = arg_kind::to_arg_single_kind(arg).filter(|_| has_map_fd) else {
+                return ArgOutcome::Unavailable;
+            };
+            contract.singles.push(ArgSingle {
+                kind,
                 or_null: false,
                 reg: Reg { v: i as u8 },
             });
@@ -225,7 +255,9 @@ pub(crate) fn process_arg(
         | EbpfArgumentType::PtrToReadonlyMemOrNull
         | EbpfArgumentType::PtrToReadonlyMem
         | EbpfArgumentType::PtrToWritableMemOrNull
-        | EbpfArgumentType::PtrToWritableMem => {
+        | EbpfArgumentType::PtrToWritableMem
+        | EbpfArgumentType::PtrToReadWriteMemOrNull
+        | EbpfArgumentType::PtrToReadWriteMem => {
             // Padding ensures `args[i + 1]` is in-bounds; the trailing
             // `DontCare` sentinel makes a missing size look like a
             // mismatch, which is the correct rejection.
@@ -239,6 +271,7 @@ pub(crate) fn process_arg(
                 EbpfArgumentType::PtrToReadableMemOrNull
                     | EbpfArgumentType::PtrToReadonlyMemOrNull
                     | EbpfArgumentType::PtrToWritableMemOrNull
+                    | EbpfArgumentType::PtrToReadWriteMemOrNull
             );
             contract.pairs.push(ArgPair {
                 kind: arg_kind::to_arg_pair_kind(arg).unwrap_or(ArgPairKind::PtrToReadableMem),

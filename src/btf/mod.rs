@@ -368,11 +368,15 @@ pub enum BtfKind {
         name: Option<String>,
         members: Vec<BtfStructMember>,
         size_in_bytes: u32,
+        /// How the offset fields of the members are encoded (see `btf_member`).
+        kind_flag: bool,
     },
     Union {
         name: Option<String>,
         members: Vec<BtfStructMember>,
         size_in_bytes: u32,
+        /// How the offset fields of the members are encoded (see `btf_member`).
+        kind_flag: bool,
     },
     Enum {
         name: Option<String>,

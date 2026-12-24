@@ -7,25 +7,28 @@
 //! program-type table, map-type table, map parsing, and the assembled
 //! `EbpfPlatform` implementation.
 
+use std::sync::Arc;
+
 use std::rc::Rc;
 
-use crate::elf_loader::UnmarshalError;
+use crate::elf_loader::{UnmarshalError, map_flags_to_program_access};
 use crate::ir::syntax::{ArgPair, ArgPairKind, ArgSingle, ArgSingleKind, Call, CallKind, Reg};
 use crate::linux::kfunc;
 use crate::linux::spec_prototypes::{self, HelperPrototype};
 use crate::linux::spec_type_descriptors::{
-    self, CGROUP_DEV_DESCR, CGROUP_SOCK_DESCR, CGROUP_SYSCTL_DESCR, FLOW_DISSECTOR_DESCR,
-    KPROBE_DESCR, LIRC_MODE2_DESCR, LWT_INOUT_DESCR, LWT_XMIT_DESCR, NETFILTER_DESCR,
-    PERF_EVENT_DESCR, SCHED_DESCR, SK_LOOKUP_DESCR, SK_MSG_MD, SK_REUSEPORT_DESCR, SK_SKB_DESCR,
-    SOCK_ADDR_DESCR, SOCK_OPS_DESCR, SOCKET_FILTER_DESCR, SOCKOPT_DESCR, SYSCALL_DESCR,
-    TRACEPOINT_DESCR, TRACING_DESCR, UNSPEC_DESCR, XDP_DESCR,
+    self as descr, CGROUP_DEV_DESCR, CGROUP_SOCK_DESCR, CGROUP_SYSCTL_DESCR, FLOW_DISSECTOR_DESCR,
+    ITER_DESCR, KPROBE_DESCR, LIRC_MODE2_DESCR, LWT_INOUT_DESCR, LWT_XMIT_DESCR, NETFILTER_DESCR,
+    PERF_EVENT_DESCR, RAW_TRACEPOINT_DESCR, SCHED_DESCR, SK_LOOKUP_DESCR, SK_MSG_MD,
+    SK_REUSEPORT_DESCR, SK_SKB_DESCR, SOCK_ADDR_DESCR, SOCK_OPS_DESCR, SOCKET_FILTER_DESCR,
+    SOCKOPT_DESCR, STRUCT_OPS_DESCR, SYSCALL_DESCR, TRACEPOINT_DESCR, TRACING_DESCR, UNSPEC_DESCR,
+    XDP_DESCR,
 };
 use crate::platform::{EbpfPlatform, KsymBtfId};
 use crate::spec::config::EbpfVerifierOptions;
 use crate::spec::ebpf_base::EbpfCtxDescriptor;
 use crate::spec::type_descriptors::{
-    EbpfMapDescriptor, EbpfMapType, EbpfMapValueType, EbpfProgramType, EbpfStructDescriptor,
-    EquivalenceKey, ProgramInfo,
+    EbpfMapDescriptor, EbpfMapType, EbpfMapValueType, EbpfProgramType, EbpfReturnRange,
+    EbpfStructDescriptor, NO_INNER_MAP_FD, ProgramInfo, mock_map_fds_by_type,
 };
 
 // ── BPF program-type constants (from linux/bpf.h) ──────────────────
@@ -153,41 +156,91 @@ pub struct BpfLoadMapDef {
     pub numa_node: u32,
 }
 
-// ── Helper to build an EbpfProgramType ─────────────────────────────
+/// iproute2's `struct bpf_elf_map`. Only its first five fields are those of
+/// `BpfLoadMapDef`: the word that is `inner_map_idx` there is the map's own id
+/// here, and a map of maps names its inner map by that map's id.
+/// Mirrors C++ `BpfElfMapDef`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct BpfElfMapDef {
+    map_type: u32,
+    size_key: u32,
+    size_value: u32,
+    max_elem: u32,
+    flags: u32,
+    id: u32,
+    pinning: u32,
+    inner_id: u32,
+    inner_idx: u32,
+}
+
+// ── Helpers to build an EbpfProgramType ─────────────────────────────
 
 fn ptype(
     name: &str,
-    descr: Option<&'static EbpfCtxDescriptor>,
+    descr: &'static EbpfCtxDescriptor,
     native_type: u64,
     prefixes: &[&str],
-) -> EbpfProgramType {
-    ptype_with_privilege(name, descr, native_type, prefixes, false)
-}
-
-fn ptype_privileged(
-    name: &str,
-    descr: Option<&'static EbpfCtxDescriptor>,
-    native_type: u64,
-    prefixes: &[&str],
-) -> EbpfProgramType {
-    ptype_with_privilege(name, descr, native_type, prefixes, true)
-}
-
-fn ptype_with_privilege(
-    name: &str,
-    descr: Option<&'static EbpfCtxDescriptor>,
-    native_type: u64,
-    prefixes: &[&str],
-    is_privileged: bool,
 ) -> EbpfProgramType {
     EbpfProgramType {
         name: name.to_owned(),
-        ctx_descriptor: descr,
+        ctx_descriptor: Some(descr),
         platform_specific_data: native_type,
         section_prefixes: prefixes.iter().map(|s| (*s).to_owned()).collect(),
-        is_privileged,
-        // Set later by get_program_type_linux from the matched section prefix.
-        is_sleepable: false,
+        // `is_sleepable` is set later by `get_program_type_linux` from the matched
+        // section prefix.
+        ..EbpfProgramType::default()
+    }
+}
+
+/// The wrappers below each add one grant or limit to a program type.
+trait ProgramTypeExt: Sized {
+    fn privileged(self) -> Self;
+    fn with_writable_ctx(self) -> Self;
+    /// Allows LD_ABS/LD_IND, for a program type whose context is an sk_buff
+    /// (may_access_skb() in kernel/bpf/verifier.c).
+    fn with_legacy_packet_access(self) -> Self;
+    /// Lets a program type write the packet as well as read it: the types that
+    /// may_access_direct_pkt_data() in kernel/bpf/verifier.c gives write access, and those
+    /// that stand for a tc program. Linux also counts cgroup_sockopt among them, for its
+    /// option buffer, which is not modeled as a packet here.
+    fn with_writable_packet(self) -> Self;
+    /// Gives a program type the layout of its context: the fields it has and the accesses each
+    /// admits. Every program type here has one. Linux rewrites the accesses to most contexts,
+    /// and admits only some accesses to the others, so a program type without a layout may
+    /// access none of its context (see the T_CTX case of ValidAccess in the checker).
+    fn with_ctx_layout(self, layout: &'static EbpfStructDescriptor) -> Self;
+    /// Limits the values a program type may return. The ranges are those of
+    /// return_retval_range() in kernel/bpf/verifier.c. Where Linux makes the range depend on
+    /// the attach point, the program type has one row per range, told apart by the section
+    /// prefix that names the attach point.
+    fn returning(self, min: i32, max: i32) -> Self;
+}
+
+impl ProgramTypeExt for EbpfProgramType {
+    fn privileged(mut self) -> Self {
+        self.is_privileged = true;
+        self
+    }
+    fn with_writable_ctx(mut self) -> Self {
+        self.ctx_writable = true;
+        self
+    }
+    fn with_legacy_packet_access(mut self) -> Self {
+        self.legacy_packet_access = true;
+        self
+    }
+    fn with_writable_packet(mut self) -> Self {
+        self.packet_writable = true;
+        self
+    }
+    fn with_ctx_layout(mut self, layout: &'static EbpfStructDescriptor) -> Self {
+        self.ctx_layout = Some(layout);
+        self
+    }
+    fn returning(mut self, min: i32, max: i32) -> Self {
+        self.return_range = Some(EbpfReturnRange { min, max });
+        self
     }
 }
 
@@ -196,227 +249,431 @@ fn ptype_with_privilege(
 fn linux_socket_filter_program_type() -> EbpfProgramType {
     ptype(
         "socket_filter",
-        Some(SOCKET_FILTER_DESCR),
+        SOCKET_FILTER_DESCR,
         bpf_prog_type::SOCKET_FILTER,
         &["socket"],
     )
+    .with_writable_ctx()
+    .with_legacy_packet_access()
+    .with_ctx_layout(&descr::SK_FILTER_CTX_LAYOUT)
+}
+
+/// The name of the program type of a section whose name names none.
+pub const UNKNOWN_PROGRAM_TYPE_NAME: &str = "unknown";
+
+/// The program type of a section whose name names none. What such a program will be loaded as is
+/// not known: loaders that do not go by section names (iproute2, cilium) leave the names free. It
+/// is checked as a program on an `__sk_buff` without the data_meta pointer, which only tc programs
+/// have. It may store to the context what some program type with that context may (see
+/// `SK_BUFF_UNKNOWN_CTX_LAYOUT`), and may call the helpers that `is_helper_usable` lets a program of
+/// unknown type call.
+pub fn linux_unknown_program_type() -> EbpfProgramType {
+    ptype(
+        UNKNOWN_PROGRAM_TYPE_NAME,
+        SOCKET_FILTER_DESCR,
+        bpf_prog_type::UNSPEC,
+        &[],
+    )
+    .with_writable_ctx()
+    .with_legacy_packet_access()
+    .with_writable_packet()
+    .with_ctx_layout(&descr::SK_BUFF_UNKNOWN_CTX_LAYOUT)
 }
 
 fn linux_xdp_program_type() -> EbpfProgramType {
-    ptype("xdp", Some(XDP_DESCR), bpf_prog_type::XDP, &["xdp"])
+    ptype("xdp", XDP_DESCR, bpf_prog_type::XDP, &["xdp"])
+        .with_writable_packet()
+        .with_ctx_layout(&descr::XDP_CTX_LAYOUT)
 }
 
+/// cilium's name for a sched_cls program.
 fn cilium_lxc_program_type() -> EbpfProgramType {
-    ptype("lxc", Some(SCHED_DESCR), bpf_prog_type::SOCKET_FILTER, &[])
+    ptype("lxc", SCHED_DESCR, bpf_prog_type::SOCKET_FILTER, &[])
+        .with_writable_ctx()
+        .with_legacy_packet_access()
+        .with_writable_packet()
+        .with_ctx_layout(&descr::TC_CTX_LAYOUT)
+}
+
+/// The address fields that a cgroup_sock_addr program sees depend on its hook (see
+/// `BPF_SOCK_ADDR_FIELDS`), and so does what it may return. The section name tells the hook, so
+/// each combination is a row of its own.
+fn sock_addr_program_type(
+    prefixes: &[&str],
+    layout: &'static EbpfStructDescriptor,
+    min: i32,
+    max: i32,
+) -> EbpfProgramType {
+    ptype(
+        "cgroup_sock_addr",
+        &SOCK_ADDR_DESCR,
+        bpf_prog_type::CGROUP_SOCK_ADDR,
+        prefixes,
+    )
+    .with_writable_ctx()
+    .with_ctx_layout(layout)
+    .returning(min, max)
 }
 
 // ── linux_program_types table ──────────────────────────────────────
 
 fn linux_program_types() -> Vec<EbpfProgramType> {
+    use bpf_prog_type as t;
     vec![
-        ptype("unspec", Some(&UNSPEC_DESCR), bpf_prog_type::UNSPEC, &[]),
+        ptype("unspec", &UNSPEC_DESCR, t::UNSPEC, &[]).with_ctx_layout(&descr::NO_CTX_LAYOUT),
         linux_socket_filter_program_type(),
+        // A program that a devmap runs on a frame it transmits also sees the device the frame
+        // leaves through. The last name is that of libbpf before 1.0. These come before the row of
+        // the other xdp programs, whose prefix they share.
+        ptype(
+            "xdp",
+            XDP_DESCR,
+            t::XDP,
+            &["xdp/devmap", "xdp.frags/devmap", "xdp_devmap"],
+        )
+        .with_writable_packet()
+        .with_ctx_layout(&descr::XDP_DEVMAP_CTX_LAYOUT),
         linux_xdp_program_type(),
         ptype(
             "cgroup_device",
-            Some(&CGROUP_DEV_DESCR),
-            bpf_prog_type::CGROUP_DEVICE,
+            &CGROUP_DEV_DESCR,
+            t::CGROUP_DEVICE,
             &["cgroup/dev"],
-        ),
+        )
+        .with_ctx_layout(&descr::BPF_CGROUP_DEV_CTX_LAYOUT)
+        .returning(0, 1),
+        // Without an attach point in the section name the range is that of ingress, as in Linux
+        // for a program loaded without an expected attach type.
         ptype(
             "cgroup_skb",
-            Some(SOCKET_FILTER_DESCR),
-            bpf_prog_type::CGROUP_SKB,
-            &["cgroup/skb"],
-        ),
+            SOCKET_FILTER_DESCR,
+            t::CGROUP_SKB,
+            &["cgroup/skb", "cgroup_skb/ingress"],
+        )
+        .with_writable_ctx()
+        .with_ctx_layout(&descr::CG_SKB_CTX_LAYOUT)
+        .returning(0, 1),
+        // On egress, bit 1 of the result asks for congestion notification.
+        ptype(
+            "cgroup_skb",
+            SOCKET_FILTER_DESCR,
+            t::CGROUP_SKB,
+            &["cgroup_skb/egress"],
+        )
+        .with_writable_ctx()
+        .with_ctx_layout(&descr::CG_SKB_CTX_LAYOUT)
+        .returning(0, 3),
+        // cgroup/sock, cgroup/sock_create and cgroup/sock_release.
         ptype(
             "cgroup_sock",
-            Some(&CGROUP_SOCK_DESCR),
-            bpf_prog_type::CGROUP_SOCK,
+            &CGROUP_SOCK_DESCR,
+            t::CGROUP_SOCK,
             &["cgroup/sock"],
-        ),
-        ptype_privileged(
+        )
+        .with_writable_ctx()
+        .with_ctx_layout(&descr::BPF_SOCK_CREATE_LAYOUT)
+        .returning(0, 1),
+        // A post_bind hook runs on the socket that was bound, a struct bpf_sock like the other
+        // cgroup_sock hooks and unlike cgroup/bind, which runs on the address before the bind. It
+        // may store to no field of the socket, and sees the source address of its own family
+        // (__sock_filter_check_attach_type() in net/core/filter.c). The row that names no family
+        // comes last.
+        ptype(
+            "cgroup_sock",
+            &CGROUP_SOCK_DESCR,
+            t::CGROUP_SOCK,
+            &["cgroup/post_bind4"],
+        )
+        .with_ctx_layout(&descr::BPF_SOCK_POST_BIND4_LAYOUT)
+        .returning(0, 1),
+        ptype(
+            "cgroup_sock",
+            &CGROUP_SOCK_DESCR,
+            t::CGROUP_SOCK,
+            &["cgroup/post_bind6"],
+        )
+        .with_ctx_layout(&descr::BPF_SOCK_POST_BIND6_LAYOUT)
+        .returning(0, 1),
+        ptype(
+            "cgroup_sock",
+            &CGROUP_SOCK_DESCR,
+            t::CGROUP_SOCK,
+            &["cgroup/post_bind"],
+        )
+        .with_ctx_layout(&descr::BPF_SOCK_POST_BIND_LAYOUT)
+        .returning(0, 1),
+        // The sections that libbpf loads as kprobe programs (its SEC_DEFs of type KPROBE): kprobe,
+        // kretprobe, uprobe, uretprobe, ksyscall, kretsyscall and usdt, each on its own or followed
+        // by "/" and a target, and the forms with ".multi", ".session" or ".s" after the name,
+        // which begin with the same names. All of them run on a pt_regs. The ".s" forms may sleep;
+        // they are checked as programs that may not, which only refuses more.
+        ptype(
             "kprobe",
-            Some(&KPROBE_DESCR),
-            bpf_prog_type::KPROBE,
-            &["kprobe/", "kretprobe/"],
-        ),
-        ptype(
-            "lwt_in",
-            Some(LWT_INOUT_DESCR),
-            bpf_prog_type::LWT_IN,
-            &["lwt_in"],
-        ),
-        ptype(
-            "lwt_out",
-            Some(LWT_INOUT_DESCR),
-            bpf_prog_type::LWT_OUT,
-            &["lwt_out"],
-        ),
-        ptype(
-            "lwt_xmit",
-            Some(LWT_XMIT_DESCR),
-            bpf_prog_type::LWT_XMIT,
-            &["lwt_xmit"],
-        ),
+            &KPROBE_DESCR,
+            t::KPROBE,
+            &[
+                "kprobe",
+                "kretprobe",
+                "uprobe",
+                "uretprobe",
+                "ksyscall",
+                "kretsyscall",
+                "usdt",
+            ],
+        )
+        .privileged()
+        .with_ctx_layout(&descr::PT_REGS_CTX_LAYOUT),
+        ptype("lwt_in", LWT_INOUT_DESCR, t::LWT_IN, &["lwt_in"])
+            .with_writable_ctx()
+            .with_ctx_layout(&descr::LWT_CTX_LAYOUT),
+        ptype("lwt_out", LWT_INOUT_DESCR, t::LWT_OUT, &["lwt_out"])
+            .with_writable_ctx()
+            .with_ctx_layout(&descr::LWT_CTX_LAYOUT),
+        ptype("lwt_xmit", LWT_XMIT_DESCR, t::LWT_XMIT, &["lwt_xmit"])
+            .with_writable_ctx()
+            .with_writable_packet()
+            .with_ctx_layout(&descr::LWT_CTX_LAYOUT),
         ptype(
             "perf_event",
-            Some(&PERF_EVENT_DESCR),
-            bpf_prog_type::PERF_EVENT,
+            &PERF_EVENT_DESCR,
+            t::PERF_EVENT,
             &["perf_section", "perf_event"],
-        ),
-        ptype(
-            "sched_act",
-            Some(SCHED_DESCR),
-            bpf_prog_type::SCHED_ACT,
-            &["action"],
-        ),
+        )
+        .with_ctx_layout(&descr::BPF_PERF_EVENT_DATA_LAYOUT),
+        ptype("sched_act", SCHED_DESCR, t::SCHED_ACT, &["action"])
+            .with_writable_ctx()
+            .with_legacy_packet_access()
+            .with_writable_packet()
+            .with_ctx_layout(&descr::TC_CTX_LAYOUT),
+        // libbpf also names tc programs "tc", "tc/..." and "tcx/...".
         ptype(
             "sched_cls",
-            Some(SCHED_DESCR),
-            bpf_prog_type::SCHED_CLS,
-            &["classifier"],
-        ),
-        ptype(
-            "sk_skb",
-            Some(SK_SKB_DESCR),
-            bpf_prog_type::SK_SKB,
-            &["sk_skb"],
-        ),
-        ptype(
-            "sock_ops",
-            Some(&SOCK_OPS_DESCR),
-            bpf_prog_type::SOCK_OPS,
-            &["sockops"],
-        ),
+            SCHED_DESCR,
+            t::SCHED_CLS,
+            &["classifier", "tc"],
+        )
+        .with_writable_ctx()
+        .with_legacy_packet_access()
+        .with_writable_packet()
+        .with_ctx_layout(&descr::TC_CTX_LAYOUT),
+        ptype("sk_skb", SK_SKB_DESCR, t::SK_SKB, &["sk_skb"])
+            .with_writable_ctx()
+            .with_writable_packet()
+            .with_ctx_layout(&descr::SK_SKB_CTX_LAYOUT),
+        ptype("sock_ops", &SOCK_OPS_DESCR, t::SOCK_OPS, &["sockops"])
+            .with_writable_ctx()
+            .with_ctx_layout(&descr::BPF_SOCK_OPS_LAYOUT)
+            .returning(0, 1),
         ptype(
             "tracepoint",
-            Some(&TRACEPOINT_DESCR),
-            bpf_prog_type::TRACEPOINT,
+            &TRACEPOINT_DESCR,
+            t::TRACEPOINT,
             &["tracepoint/"],
-        ),
+        )
+        .with_ctx_layout(&descr::TRACEPOINT_CTX_LAYOUT),
+        // The two hooks differ in the fields they may store to, and only getsockopt has a result
+        // to see.
         ptype(
             "cgroup_sockopt",
-            Some(&SOCKOPT_DESCR),
-            bpf_prog_type::CGROUP_SOCKOPT,
-            &["cgroup/getsockopt", "cgroup/setsockopt"],
-        ),
+            &SOCKOPT_DESCR,
+            t::CGROUP_SOCKOPT,
+            &["cgroup/getsockopt"],
+        )
+        .with_writable_ctx()
+        .with_ctx_layout(&descr::BPF_GETSOCKOPT_LAYOUT)
+        .returning(0, 1),
         ptype(
-            "sk_msg",
-            Some(&SK_MSG_MD),
-            bpf_prog_type::SK_MSG,
-            &["sk_msg"],
-        ),
-        ptype_privileged(
+            "cgroup_sockopt",
+            &SOCKOPT_DESCR,
+            t::CGROUP_SOCKOPT,
+            &["cgroup/setsockopt"],
+        )
+        .with_writable_ctx()
+        .with_ctx_layout(&descr::BPF_SETSOCKOPT_LAYOUT)
+        .returning(0, 1),
+        ptype("sk_msg", &SK_MSG_MD, t::SK_MSG, &["sk_msg"])
+            .with_writable_packet()
+            .with_ctx_layout(&descr::SK_MSG_MD_LAYOUT),
+        // Raw tracepoints receive the tracepoint arguments as a u64 array
+        // (bpf_tracing_ctx_access), not a perf trace record.
+        ptype(
             "raw_tracepoint",
-            Some(&TRACEPOINT_DESCR),
-            bpf_prog_type::RAW_TRACEPOINT,
+            &RAW_TRACEPOINT_DESCR,
+            t::RAW_TRACEPOINT,
             &["raw_tracepoint/", "raw_tp/"],
-        ),
-        ptype_privileged(
-            "raw_tracepoint_writable",
-            Some(&TRACEPOINT_DESCR),
-            bpf_prog_type::RAW_TRACEPOINT_WRITABLE,
-            &["raw_tracepoint.w/", "raw_tp.w/"],
-        ),
+        )
+        .privileged()
+        .with_ctx_layout(&descr::RAW_TRACEPOINT_CTX_LAYOUT),
+        // The writable buffer of a writable raw tracepoint is reached through a pointer loaded
+        // from the context, not by storing into the context itself.
         ptype(
-            "cgroup_sock_addr",
-            Some(&SOCK_ADDR_DESCR),
-            bpf_prog_type::CGROUP_SOCK_ADDR,
+            "raw_tracepoint_writable",
+            &RAW_TRACEPOINT_DESCR,
+            t::RAW_TRACEPOINT_WRITABLE,
+            &["raw_tracepoint.w/", "raw_tp.w/"],
+        )
+        .privileged()
+        .with_ctx_layout(&descr::RAW_TRACEPOINT_WRITABLE_CTX_LAYOUT),
+        // A hook of one address family comes before the row of the same hooks that names no family,
+        // which is where an AF_UNIX hook ends up.
+        sock_addr_program_type(
+            &["cgroup/connect4"],
+            &descr::BPF_SOCK_ADDR_INET4_LAYOUT,
+            0,
+            1,
+        ),
+        sock_addr_program_type(
+            &["cgroup/connect6"],
+            &descr::BPF_SOCK_ADDR_INET6_LAYOUT,
+            0,
+            1,
+        ),
+        sock_addr_program_type(
+            &["cgroup/sendmsg4"],
+            &descr::BPF_SOCK_ADDR_SENDMSG4_LAYOUT,
+            0,
+            1,
+        ),
+        sock_addr_program_type(
+            &["cgroup/sendmsg6"],
+            &descr::BPF_SOCK_ADDR_SENDMSG6_LAYOUT,
+            0,
+            1,
+        ),
+        sock_addr_program_type(
+            &["cgroup/connect", "cgroup/sendmsg"],
+            &descr::BPF_SOCK_ADDR_OTHER_LAYOUT,
+            0,
+            1,
+        ),
+        // Bit 1 of a bind program's result asks to skip the check of the port against the
+        // privileged range.
+        sock_addr_program_type(&["cgroup/bind4"], &descr::BPF_SOCK_ADDR_INET4_LAYOUT, 0, 3),
+        sock_addr_program_type(&["cgroup/bind6"], &descr::BPF_SOCK_ADDR_INET6_LAYOUT, 0, 3),
+        sock_addr_program_type(&["cgroup/bind"], &descr::BPF_SOCK_ADDR_OTHER_LAYOUT, 0, 3),
+        // These hooks run after the operation has happened and cannot refuse it.
+        sock_addr_program_type(
             &[
-                "cgroup/bind",
-                "cgroup/post_bind",
-                "cgroup/connect",
-                "cgroup/sendmsg",
-                "cgroup/recvmsg",
-                "cgroup/getpeername",
-                "cgroup/getsockname",
+                "cgroup/recvmsg4",
+                "cgroup/getpeername4",
+                "cgroup/getsockname4",
             ],
+            &descr::BPF_SOCK_ADDR_INET4_LAYOUT,
+            1,
+            1,
+        ),
+        sock_addr_program_type(
+            &[
+                "cgroup/recvmsg6",
+                "cgroup/getpeername6",
+                "cgroup/getsockname6",
+            ],
+            &descr::BPF_SOCK_ADDR_INET6_LAYOUT,
+            1,
+            1,
+        ),
+        sock_addr_program_type(
+            &["cgroup/recvmsg", "cgroup/getpeername", "cgroup/getsockname"],
+            &descr::BPF_SOCK_ADDR_OTHER_LAYOUT,
+            1,
+            1,
         ),
         ptype(
             "lwt_seg6local",
-            Some(LWT_XMIT_DESCR),
-            bpf_prog_type::LWT_SEG6LOCAL,
+            LWT_XMIT_DESCR,
+            t::LWT_SEG6LOCAL,
             &["lwt_seg6local"],
-        ),
+        )
+        .with_writable_ctx()
+        .with_ctx_layout(&descr::LWT_CTX_LAYOUT),
         ptype(
             "lirc_mode2",
-            Some(&LIRC_MODE2_DESCR),
-            bpf_prog_type::LIRC_MODE2,
+            &LIRC_MODE2_DESCR,
+            t::LIRC_MODE2,
             &["lirc_mode2"],
-        ),
+        )
+        .with_ctx_layout(&descr::LIRC_MODE2_CTX_LAYOUT),
         ptype(
             "sk_reuseport",
-            Some(&SK_REUSEPORT_DESCR),
-            bpf_prog_type::SK_REUSEPORT,
+            &SK_REUSEPORT_DESCR,
+            t::SK_REUSEPORT,
             &["sk_reuseport/"],
-        ),
+        )
+        .with_ctx_layout(&descr::SK_REUSEPORT_MD_LAYOUT),
         ptype(
             "flow_dissector",
-            Some(&FLOW_DISSECTOR_DESCR),
-            bpf_prog_type::FLOW_DISSECTOR,
+            &FLOW_DISSECTOR_DESCR,
+            t::FLOW_DISSECTOR,
             &["flow_dissector"],
-        ),
+        )
+        .with_ctx_layout(&descr::FLOW_DISSECTOR_CTX_LAYOUT),
         ptype(
             "cgroup_sysctl",
-            Some(&CGROUP_SYSCTL_DESCR),
-            bpf_prog_type::CGROUP_SYSCTL,
+            &CGROUP_SYSCTL_DESCR,
+            t::CGROUP_SYSCTL,
             &["cgroup/sysctl"],
-        ),
-        ptype(
-            "ext",
-            Some(&UNSPEC_DESCR),
-            bpf_prog_type::EXT,
-            &["freplace/"],
-        ),
+        )
+        .with_writable_ctx()
+        .with_ctx_layout(&descr::BPF_SYSCTL_LAYOUT)
+        .returning(0, 1),
+        ptype("ext", &UNSPEC_DESCR, t::EXT, &["freplace/"]).with_ctx_layout(&descr::NO_CTX_LAYOUT),
+        // The argument array is where the trampoline saved the traced function's registers. Every
+        // context that is the arguments of a function with a BTF prototype is accessed the same way
+        // (BTF_ARGS_CTX_LAYOUT).
         ptype(
             "tracing",
-            Some(&TRACING_DESCR),
-            bpf_prog_type::TRACING,
-            &[
-                "fentry/",
-                "fentry.s/",
-                "fexit/",
-                "fexit.s/",
-                "fmod_ret/",
-                "fmod_ret.s/",
-                "iter/",
-                "iter.s/",
-                "tp_btf/",
-                "tp_btf.s/",
-            ],
-        ),
-        // struct_ops callbacks receive function arguments as u64 array, same as fentry/fexit.
+            &TRACING_DESCR,
+            t::TRACING,
+            &["fentry/", "fentry.s/", "fexit/", "fexit.s/"],
+        )
+        .with_ctx_layout(&descr::BTF_ARGS_CTX_LAYOUT)
+        .returning(0, 0),
+        // A fmod_ret program's result replaces that of the traced function.
+        ptype(
+            "tracing",
+            &TRACING_DESCR,
+            t::TRACING,
+            &["fmod_ret/", "fmod_ret.s/"],
+        )
+        .with_ctx_layout(&descr::BTF_ARGS_CTX_LAYOUT),
+        // The other attach types of the program type do not run from a trampoline, and their
+        // contexts are not the frame of one (see TRACING_DESCR). A tp_btf program is a raw
+        // tracepoint program with typed arguments; its result is ignored.
+        ptype(
+            "tracing",
+            &RAW_TRACEPOINT_DESCR,
+            t::TRACING,
+            &["tp_btf/", "tp_btf.s/"],
+        )
+        .with_ctx_layout(&descr::BTF_ARGS_CTX_LAYOUT),
+        ptype("tracing", &ITER_DESCR, t::TRACING, &["iter/", "iter.s/"])
+            .with_ctx_layout(&descr::BTF_ARGS_CTX_LAYOUT)
+            .returning(0, 1),
+        // What a struct_ops or lsm program may return depends on the prototype of the member or
+        // hook it implements (nothing, any number, an errno, a pointer), which is not known here:
+        // any number is accepted. See docs/parity/program-types.md of the C++ project.
         ptype(
             "struct_ops",
-            Some(&TRACING_DESCR),
-            bpf_prog_type::STRUCT_OPS,
+            &STRUCT_OPS_DESCR,
+            t::STRUCT_OPS,
             &["struct_ops/", "struct_ops.s/"],
-        ),
-        ptype(
-            "lsm",
-            Some(&TRACING_DESCR),
-            bpf_prog_type::LSM,
-            &["lsm/", "lsm.s/"],
-        ),
-        ptype(
-            "sk_lookup",
-            Some(&SK_LOOKUP_DESCR),
-            bpf_prog_type::SK_LOOKUP,
-            &["sk_lookup/"],
-        ),
-        ptype(
-            "syscall",
-            Some(&SYSCALL_DESCR),
-            bpf_prog_type::SYSCALL,
-            &["syscall"],
-        ),
-        ptype(
-            "netfilter",
-            Some(&NETFILTER_DESCR),
-            bpf_prog_type::NETFILTER,
-            &["netfilter/"],
-        ),
+        )
+        .with_ctx_layout(&descr::BTF_ARGS_CTX_LAYOUT),
+        // An lsm program runs from a trampoline, like fentry.
+        ptype("lsm", &TRACING_DESCR, t::LSM, &["lsm/", "lsm.s/"])
+            .with_ctx_layout(&descr::BTF_ARGS_CTX_LAYOUT),
+        ptype("sk_lookup", &SK_LOOKUP_DESCR, t::SK_LOOKUP, &["sk_lookup/"])
+            .with_ctx_layout(&descr::BPF_SK_LOOKUP_LAYOUT)
+            .returning(0, 1),
+        ptype("syscall", &SYSCALL_DESCR, t::SYSCALL, &["syscall/"])
+            .with_writable_ctx()
+            .with_ctx_layout(&descr::SYSCALL_CTX_LAYOUT),
+        // NF_DROP or NF_ACCEPT. nf_hook_slow() acts on the verdict as returned: the upper bits of
+        // an NF_DROP are a negated errno, and if that comes out as 1 the hook's caller continues
+        // with the packet that was just freed.
+        ptype("netfilter", &NETFILTER_DESCR, t::NETFILTER, &["netfilter/"])
+            .with_ctx_layout(&descr::BPF_NF_CTX_LAYOUT)
+            .returning(0, 1),
     ]
 }
 
@@ -426,7 +683,13 @@ const LINUX_BUILTIN_CALL_MEMMOVE: i32 = -13;
 const LINUX_BUILTIN_CALL_MEMCMP: i32 = -14;
 const LINUX_BUILTIN_CALL_EXTERN_UNSPEC: i32 = -100;
 
-fn builtin_call(name: &'static str, id: i32, singles: Vec<ArgSingle>, pairs: Vec<ArgPair>) -> Call {
+fn builtin_call(
+    name: &'static str,
+    id: i32,
+    singles: Vec<ArgSingle>,
+    pairs: Vec<ArgPair>,
+    return_arg: Option<Reg>,
+) -> Call {
     Call {
         func: id,
         kind: CallKind::Builtin,
@@ -437,6 +700,7 @@ fn builtin_call(name: &'static str, id: i32, singles: Vec<ArgSingle>, pairs: Vec
         contract: crate::ir::syntax::CallContract {
             singles,
             pairs,
+            return_arg,
             ..Default::default()
         },
         stack_frame_prefix: Rc::from(""),
@@ -473,92 +737,104 @@ fn get_program_type_linux(section: &str, path: &str) -> EbpfProgramType {
         }
     }
 
-    linux_socket_filter_program_type()
+    linux_unknown_program_type()
 }
 
 // ── linux_map_types table ──────────────────────────────────────────
 
-fn map_type_entry(platform_specific_type: u32, name: &str) -> EbpfMapType {
-    EbpfMapType {
-        platform_specific_type,
-        name: name.to_owned(),
-        is_array: false,
-        value_type: EbpfMapValueType::Any,
-    }
-}
-
-fn map_type_array(platform_specific_type: u32, name: &str) -> EbpfMapType {
-    EbpfMapType {
-        platform_specific_type,
-        name: name.to_owned(),
-        is_array: true,
-        value_type: EbpfMapValueType::Any,
-    }
-}
-
-fn map_type_array_vt(
-    platform_specific_type: u32,
-    name: &str,
-    value_type: EbpfMapValueType,
-) -> EbpfMapType {
-    EbpfMapType {
-        platform_specific_type,
-        name: name.to_owned(),
-        is_array: true,
-        value_type,
-    }
-}
-
-fn map_type_vt(
-    platform_specific_type: u32,
-    name: &str,
-    value_type: EbpfMapValueType,
-) -> EbpfMapType {
-    EbpfMapType {
-        platform_specific_type,
-        name: name.to_owned(),
-        is_array: false,
-        value_type,
-    }
-}
-
 fn linux_map_types() -> Vec<EbpfMapType> {
+    use EbpfMapValueType::{Any, Map, Program};
     use bpf_map_type::*;
+    // Whether the key is an integer in range `[0, max_entries-1]`.
+    const ARRAY_KEY: bool = true;
+    const OTHER_KEY: bool = false;
+    // The last column marks the map types that check_map_prog_compatibility() in the Linux
+    // verifier lets a sleepable program use: those whose elements are freed only after a
+    // tasks-trace RCU grace period, which a sleeping program holds off.
+    const SLEEPABLE: bool = true;
+    const NOT_SLEEPABLE: bool = false;
+
+    let entry = |platform_specific_type: u32,
+                 name: &str,
+                 value_type: EbpfMapValueType,
+                 is_array: bool,
+                 usable_in_sleepable: bool| EbpfMapType {
+        platform_specific_type,
+        name: name.to_owned(),
+        is_array,
+        value_type,
+        usable_in_sleepable,
+        one_per_program: false,
+    };
+    let one_per_program = |map_type: EbpfMapType| EbpfMapType {
+        one_per_program: true,
+        ..map_type
+    };
     vec![
-        map_type_entry(UNSPEC, "UNSPEC"),
-        map_type_entry(HASH, "HASH"),
-        map_type_array(ARRAY, "ARRAY"),
-        map_type_array_vt(PROG_ARRAY, "PROG_ARRAY", EbpfMapValueType::Program),
-        map_type_array(PERF_EVENT_ARRAY, "PERF_EVENT_ARRAY"),
-        map_type_entry(PERCPU_HASH, "PERCPU_HASH"),
-        map_type_array(PERCPU_ARRAY, "PERCPU_ARRAY"),
-        map_type_entry(STACK_TRACE, "STACK_TRACE"),
-        map_type_array(CGROUP_ARRAY, "CGROUP_ARRAY"),
-        map_type_entry(LRU_HASH, "LRU_HASH"),
-        map_type_entry(LRU_PERCPU_HASH, "LRU_PERCPU_HASH"),
-        map_type_entry(LPM_TRIE, "LPM_TRIE"),
-        map_type_array_vt(ARRAY_OF_MAPS, "ARRAY_OF_MAPS", EbpfMapValueType::Map),
-        map_type_vt(HASH_OF_MAPS, "HASH_OF_MAPS", EbpfMapValueType::Map),
-        map_type_entry(DEVMAP, "DEVMAP"),
-        map_type_entry(SOCKMAP, "SOCKMAP"),
-        map_type_entry(CPUMAP, "CPUMAP"),
-        map_type_entry(XSKMAP, "XSKMAP"),
-        map_type_entry(SOCKHASH, "SOCKHASH"),
-        map_type_entry(CGROUP_STORAGE, "CGROUP_STORAGE"),
-        map_type_entry(REUSEPORT_SOCKARRAY, "REUSEPORT_SOCKARRAY"),
-        map_type_entry(PERCPU_CGROUP_STORAGE, "PERCPU_CGROUP_STORAGE"),
-        map_type_entry(QUEUE, "QUEUE"),
-        map_type_entry(STACK, "STACK"),
-        map_type_entry(SK_STORAGE, "SK_STORAGE"),
-        map_type_entry(DEVMAP_HASH, "DEVMAP_HASH"),
-        map_type_entry(STRUCT_OPS, "STRUCT_OPS"),
-        map_type_entry(RINGBUF, "RINGBUF"),
-        map_type_entry(INODE_STORAGE, "INODE_STORAGE"),
-        map_type_entry(TASK_STORAGE, "TASK_STORAGE"),
-        map_type_entry(BLOOM_FILTER, "BLOOM_FILTER"),
-        map_type_entry(USER_RINGBUF, "USER_RINGBUF"),
-        map_type_entry(CGRP_STORAGE, "CGRP_STORAGE"),
-        map_type_entry(ARENA, "ARENA"),
+        entry(UNSPEC, "UNSPEC", Any, OTHER_KEY, NOT_SLEEPABLE),
+        entry(HASH, "HASH", Any, OTHER_KEY, SLEEPABLE),
+        entry(ARRAY, "ARRAY", Any, ARRAY_KEY, SLEEPABLE),
+        entry(PROG_ARRAY, "PROG_ARRAY", Program, ARRAY_KEY, NOT_SLEEPABLE),
+        entry(
+            PERF_EVENT_ARRAY,
+            "PERF_EVENT_ARRAY",
+            Any,
+            ARRAY_KEY,
+            NOT_SLEEPABLE,
+        ),
+        entry(PERCPU_HASH, "PERCPU_HASH", Any, OTHER_KEY, SLEEPABLE),
+        entry(PERCPU_ARRAY, "PERCPU_ARRAY", Any, ARRAY_KEY, SLEEPABLE),
+        entry(STACK_TRACE, "STACK_TRACE", Any, OTHER_KEY, NOT_SLEEPABLE),
+        entry(CGROUP_ARRAY, "CGROUP_ARRAY", Any, ARRAY_KEY, NOT_SLEEPABLE),
+        entry(LRU_HASH, "LRU_HASH", Any, OTHER_KEY, SLEEPABLE),
+        entry(
+            LRU_PERCPU_HASH,
+            "LRU_PERCPU_HASH",
+            Any,
+            OTHER_KEY,
+            SLEEPABLE,
+        ),
+        entry(LPM_TRIE, "LPM_TRIE", Any, OTHER_KEY, NOT_SLEEPABLE),
+        entry(ARRAY_OF_MAPS, "ARRAY_OF_MAPS", Map, ARRAY_KEY, SLEEPABLE),
+        entry(HASH_OF_MAPS, "HASH_OF_MAPS", Map, OTHER_KEY, SLEEPABLE),
+        entry(DEVMAP, "DEVMAP", Any, ARRAY_KEY, NOT_SLEEPABLE),
+        entry(SOCKMAP, "SOCKMAP", Any, ARRAY_KEY, NOT_SLEEPABLE),
+        entry(CPUMAP, "CPUMAP", Any, ARRAY_KEY, NOT_SLEEPABLE),
+        entry(XSKMAP, "XSKMAP", Any, ARRAY_KEY, NOT_SLEEPABLE),
+        entry(SOCKHASH, "SOCKHASH", Any, OTHER_KEY, NOT_SLEEPABLE),
+        one_per_program(entry(
+            CGROUP_STORAGE,
+            "CGROUP_STORAGE",
+            Any,
+            OTHER_KEY,
+            NOT_SLEEPABLE,
+        )),
+        entry(
+            REUSEPORT_SOCKARRAY,
+            "REUSEPORT_SOCKARRAY",
+            Any,
+            ARRAY_KEY,
+            NOT_SLEEPABLE,
+        ),
+        one_per_program(entry(
+            PERCPU_CGROUP_STORAGE,
+            "PERCPU_CGROUP_STORAGE",
+            Any,
+            OTHER_KEY,
+            NOT_SLEEPABLE,
+        )),
+        entry(QUEUE, "QUEUE", Any, OTHER_KEY, SLEEPABLE),
+        entry(STACK, "STACK", Any, OTHER_KEY, SLEEPABLE),
+        entry(SK_STORAGE, "SK_STORAGE", Any, OTHER_KEY, SLEEPABLE),
+        entry(DEVMAP_HASH, "DEVMAP_HASH", Any, OTHER_KEY, NOT_SLEEPABLE),
+        entry(STRUCT_OPS, "STRUCT_OPS", Any, OTHER_KEY, NOT_SLEEPABLE),
+        entry(RINGBUF, "RINGBUF", Any, OTHER_KEY, SLEEPABLE),
+        entry(INODE_STORAGE, "INODE_STORAGE", Any, OTHER_KEY, SLEEPABLE),
+        entry(TASK_STORAGE, "TASK_STORAGE", Any, OTHER_KEY, SLEEPABLE),
+        entry(BLOOM_FILTER, "BLOOM_FILTER", Any, OTHER_KEY, NOT_SLEEPABLE),
+        entry(USER_RINGBUF, "USER_RINGBUF", Any, OTHER_KEY, SLEEPABLE),
+        entry(CGRP_STORAGE, "CGRP_STORAGE", Any, OTHER_KEY, SLEEPABLE),
+        entry(ARENA, "ARENA", Any, OTHER_KEY, SLEEPABLE),
     ]
 }
 
@@ -579,47 +855,132 @@ fn get_map_type_linux(platform_specific_type: u32) -> EbpfMapType {
     t
 }
 
-// ── Stubs for functions defined elsewhere ──────────────────────────
+// ── Legacy maps sections ───────────────────────────────────────────
 
-/// Assign a synthetic mock FD for a map, deduplicating against already-parsed
-/// descriptors. Pure function of the accumulated descriptor table — no external
-/// state needed.
+/// How the records of a legacy maps section name the inner map of a map of maps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InnerMapNaming {
+    /// The record has no field for it.
+    None,
+    /// `BpfLoadMapDef::inner_map_idx`: the position of the inner map in the table of maps.
+    ByIndex,
+    /// `BpfElfMapDef::inner_id`: the id of the inner map.
+    ById,
+}
+
+/// A legacy record carries no tag saying which loader's struct it is. Loaders go by its size, and
+/// so does this:
+/// - up to 20 bytes: libbpf's `struct bpf_map_def`, which ends with map_flags. No field names an
+///   inner map.
+/// - 24 or 28 bytes: `BpfLoadMapDef`, the struct of the kernel samples' loader, with or without
+///   numa_node.
+/// - 32 or 36 bytes: iproute2's `struct bpf_elf_map`, with or without inner_idx. iproute2 reads a
+///   record shorter than its struct as one padded with zeros, so a 32-byte record still has
+///   inner_id.
+/// - longer: no known layout, so no field is known to name an inner map.
 ///
-/// Mirrors upstream `allocate_mock_map_fd` in `linux_platform.cpp` (introduced
-/// in 4465b3f0). Note that numbering is `map_descriptors.len() + 1`, which can
-/// be sparse when earlier descriptors shared an equivalence key and reused an
-/// existing FD.
-fn allocate_mock_map_fd(
-    map_descriptors: &[EbpfMapDescriptor],
-    map_type: &EbpfMapType,
-    key_size: u32,
-    value_size: u32,
-    max_entries: u32,
-) -> i32 {
-    let equiv = EquivalenceKey {
-        value_type: map_type.value_type,
-        key_size,
-        value_size,
-        max_entries: if map_type.is_array { max_entries } else { 0 },
-    };
-    for desc in map_descriptors {
-        let existing_type = get_map_type_linux(desc.map_type);
-        let existing = EquivalenceKey {
-            value_type: existing_type.value_type,
-            key_size: desc.key_size,
-            value_size: desc.value_size,
-            max_entries: if existing_type.is_array {
-                desc.max_entries
-            } else {
-                0
-            },
-        };
-        if existing == equiv {
-            return desc.original_fd;
-        }
+/// iproute2 also accepts records of 28 bytes and less. They end before inner_id, so it creates no
+/// map of maps from them, and reading them the other loaders' way gives such a map no meaning that
+/// iproute2 gives it another.
+fn inner_map_naming(map_def_size: usize) -> InnerMapNaming {
+    const INNER_MAP_IDX_END: usize = std::mem::offset_of!(BpfLoadMapDef, inner_map_idx) + 4;
+    if map_def_size < INNER_MAP_IDX_END {
+        InnerMapNaming::None
+    } else if map_def_size <= std::mem::size_of::<BpfLoadMapDef>() {
+        InnerMapNaming::ByIndex
+    } else if map_def_size <= std::mem::size_of::<BpfElfMapDef>() {
+        InnerMapNaming::ById
+    } else {
+        InnerMapNaming::None
     }
-    // +1 so 0 is the null FD
-    map_descriptors.len() as i32 + 1
+}
+
+/// The fields of a legacy record as words in native byte order. The words that a short record lacks
+/// are 0, and what a long one has beyond them is left out.
+fn legacy_record_words<const N: usize>(record: &[u8]) -> [u32; N] {
+    let mut words = [0u32; N];
+    let mut padded = vec![0u8; N * 4];
+    let copy_len = record.len().min(padded.len());
+    padded[..copy_len].copy_from_slice(&record[..copy_len]);
+    for (word, chunk) in words.iter_mut().zip(padded.as_chunks::<4>().0) {
+        *word = u32::from_ne_bytes(*chunk);
+    }
+    words
+}
+
+/// For each record of a legacy maps section, the position in the table of maps of the inner map it
+/// names, or `NO_INNER_MAP_FD`. The first record of the section will be at position `base_index`.
+///
+/// A lookup in a map of maps is analyzed as yielding the map named here, so this must be the map the
+/// loader gives the kernel as the inner map: the kernel then lets only maps of that type, key size
+/// and value size into the outer map. A record that names none must get none. Reading a missing
+/// field as 0 would name the first map.
+///
+/// Only a map of maps names an inner map. In other records loaders ignore the field, and so does
+/// this function.
+fn legacy_inner_map_indices(
+    records: &[&[u8]],
+    map_def_size: usize,
+    base_index: usize,
+) -> Result<Vec<i32>, UnmarshalError> {
+    let mut result = vec![NO_INNER_MAP_FD; records.len()];
+    let naming = inner_map_naming(map_def_size);
+    if naming == InnerMapNaming::None {
+        return Ok(result);
+    }
+    // Both structs fit in a BpfElfMapDef and share the fields up to flags. The bytes a shorter
+    // record lacks are 0.
+    let defs: Vec<BpfElfMapDef> = records
+        .iter()
+        .map(|record| {
+            let words: [u32; 9] = legacy_record_words(record);
+            BpfElfMapDef {
+                map_type: words[0],
+                size_key: words[1],
+                size_value: words[2],
+                max_elem: words[3],
+                flags: words[4],
+                id: words[5],
+                pinning: words[6],
+                inner_id: words[7],
+                inner_idx: words[8],
+            }
+        })
+        .collect();
+    for (i, def) in defs.iter().enumerate() {
+        if get_map_type_linux(def.map_type).value_type != EbpfMapValueType::Map {
+            continue;
+        }
+        if naming == InnerMapNaming::ByIndex {
+            // The word after flags. resolve_inner_map_references_linux checks that it is a
+            // position in the table.
+            let inner_map_idx = def.id;
+            result[i] = i32::try_from(inner_map_idx).map_err(|_| {
+                UnmarshalError(format!(
+                    "bad inner map index {inner_map_idx} for map {}",
+                    base_index + i
+                ))
+            })?;
+            continue;
+        }
+        // iproute2 (bpf_find_map_id in lib/bpf_legacy.c) takes the first map of the object with
+        // this id, and refuses to load a map of maps whose inner_id is 0 or is the id of no map.
+        let inner_id = def.inner_id;
+        if inner_id == 0 {
+            continue;
+        }
+        let inner = defs
+            .iter()
+            .position(|other| other.id == inner_id)
+            .ok_or_else(|| {
+                UnmarshalError(format!(
+                    "unknown inner map id {inner_id} for map {}",
+                    base_index + i
+                ))
+            })?;
+        result[i] = (base_index + inner) as i32;
+    }
+    Ok(result)
 }
 
 /// Stub for `find_map_descriptor` (defined in `elf_loader.cpp`).
@@ -637,23 +998,27 @@ fn parse_maps_section_linux(
     record_size: usize,
     count: usize,
     options: &EbpfVerifierOptions,
-) {
-    let mut mapdefs = Vec::with_capacity(count);
-    for i in 0..count {
-        let src_offset = i * record_size;
-        let def = parse_map_def_record(&data[src_offset..], record_size);
-        mapdefs.push(def);
+) -> Result<(), UnmarshalError> {
+    let records: Vec<&[u8]> = data.chunks_exact(record_size).take(count).collect();
+    if records.len() != count {
+        return Err(UnmarshalError(
+            "Malformed legacy maps section: truncated record".into(),
+        ));
     }
+    let mapdefs: Vec<BpfLoadMapDef> = records.iter().map(|r| parse_map_def_record(r)).collect();
+    let inner_map_indices = legacy_inner_map_indices(&records, record_size, map_descriptors.len())?;
 
-    for s in &mapdefs {
+    // The fd is the only identity a map has in the analysis (get_map_descriptor_linux returns the
+    // first descriptor carrying it), so every definition gets its own mock fd even when its shape
+    // matches an earlier one: maps of the same shape can still differ in type, inner map and
+    // address.
+    // +1 so 0 is the null FD.
+    let types: Vec<u32> = mapdefs.iter().map(|s| s.map_type).collect();
+    let mock_fds = mock_map_fds_by_type(&types, map_descriptors.len() as i32 + 1);
+
+    for (i, s) in mapdefs.iter().enumerate() {
         let original_fd = if options.mock_map_fds {
-            allocate_mock_map_fd(
-                map_descriptors,
-                &get_map_type_linux(s.map_type),
-                s.key_size,
-                s.value_size,
-                s.max_entries,
-            )
+            mock_fds[i]
         } else {
             create_map_linux(s.map_type, s.key_size, s.value_size, s.max_entries)
         };
@@ -663,45 +1028,42 @@ fn parse_maps_section_linux(
             key_size: s.key_size,
             value_size: s.value_size,
             max_entries: s.max_entries,
-            // Temporarily fill in the index.  This will be replaced in the
-            // resolve_inner_map_references pass.
-            inner_map_fd: s.inner_map_idx as i32,
+            // A position; see resolve_inner_map_references_linux.
+            inner_map_fd: inner_map_indices[i],
             name: String::new(),
             is_inner_map_template: false,
+            program_access: map_flags_to_program_access(s.map_flags)?,
         });
     }
+    Ok(())
 }
 
-fn parse_map_def_record(record: &[u8], record_size: usize) -> BpfLoadMapDef {
-    let mut padded = [0u8; std::mem::size_of::<BpfLoadMapDef>()];
-    let copy_len = record_size.min(padded.len()).min(record.len());
-    padded[..copy_len].copy_from_slice(&record[..copy_len]);
-
-    let mut fields = [0u32; 7];
-    for (field, chunk) in fields.iter_mut().zip(padded.as_chunks::<4>().0) {
-        *field = u32::from_ne_bytes(*chunk);
-    }
+fn parse_map_def_record(record: &[u8]) -> BpfLoadMapDef {
+    let words: [u32; 7] = legacy_record_words(record);
     BpfLoadMapDef {
-        map_type: fields[0],
-        key_size: fields[1],
-        value_size: fields[2],
-        max_entries: fields[3],
-        map_flags: fields[4],
-        inner_map_idx: fields[5],
-        numa_node: fields[6],
+        map_type: words[0],
+        key_size: words[1],
+        value_size: words[2],
+        max_entries: words[3],
+        map_flags: words[4],
+        inner_map_idx: words[5],
+        numa_node: words[6],
     }
 }
 
 // ── resolve_inner_map_references_linux ─────────────────────────────
 
-/// Resolve inner map references: replace the temporary inner_map_idx with the
-/// actual original_fd of the referenced map.
+/// Replace the position that `parse_maps_section_linux` left in each `inner_map_fd` by
+/// the fd of the map there.
 fn resolve_inner_map_references_linux(
     map_descriptors: &mut [EbpfMapDescriptor],
 ) -> Result<(), UnmarshalError> {
     let len = map_descriptors.len();
     for i in 0..len {
-        let inner = map_descriptors[i].inner_map_fd; // Get the inner_map_idx back.
+        let inner = map_descriptors[i].inner_map_fd;
+        if inner == NO_INNER_MAP_FD {
+            continue;
+        }
         if inner < 0 || (inner as usize) >= len {
             return Err(UnmarshalError(format!(
                 "bad inner map index {inner} for map {i}"
@@ -717,7 +1079,7 @@ fn resolve_inner_map_references_linux(
 /// Try to allocate a Linux map via the real `bpf()` syscall.
 ///
 /// Only invoked when `options.mock_map_fds` is false. The caller handles the
-/// mock path via `allocate_mock_map_fd`.
+/// mock path via `mock_map_fds_by_type`.
 fn create_map_linux(map_type_id: u32, key_size: u32, value_size: u32, _max_entries: u32) -> i32 {
     #[cfg(target_os = "linux")]
     {
@@ -779,7 +1141,7 @@ fn get_map_descriptor_linux(
 /// the C++ code kept in the global `thread_local_program_info`.
 pub struct LinuxPlatform {
     /// Map descriptors accumulated during ELF loading.
-    pub map_descriptors: Vec<EbpfMapDescriptor>,
+    pub map_descriptors: Arc<Vec<EbpfMapDescriptor>>,
     /// Conformance groups bitmask.
     pub conformance_groups: u32,
     /// Context descriptor for the current program type.
@@ -794,7 +1156,7 @@ pub struct LinuxPlatform {
 impl LinuxPlatform {
     pub fn new() -> Self {
         Self {
-            map_descriptors: Vec::new(),
+            map_descriptors: Arc::default(),
             conformance_groups: conformance_groups::DEFAULT_GROUPS | conformance_groups::PACKET,
             ctx_descriptor: None,
             program_type_name: None,
@@ -841,7 +1203,8 @@ impl EbpfPlatform for LinuxPlatform {
         // Synthetic BTF IDs for test/sample kfunc symbols.  IDs 20001-20012, 21000 are
         // intentionally NOT in kfunc_prototypes — they exist only to exercise the ELF
         // relocation rewrite path and will fail prototype lookup during verification.
-        // IDs 1009-1010 (cpumask) have prototype entries and will verify.
+        // IDs 1009-1010 (cpumask) have prototype entries; 1010 is KF_RELEASE and is rejected by
+        // make_kfunc_call_result.
         // In production, the platform callout resolves to real kernel/module BTF IDs.
         match name {
             "bpf_skb_ct_lookup" => Some(KsymBtfId {
@@ -934,6 +1297,7 @@ impl EbpfPlatform for LinuxPlatform {
                     size: reg3,
                     can_be_zero: false,
                 }],
+                Some(reg1),
             )),
             LINUX_BUILTIN_CALL_MEMCPY | LINUX_BUILTIN_CALL_MEMMOVE => Some(builtin_call(
                 if id == LINUX_BUILTIN_CALL_MEMCPY {
@@ -959,6 +1323,7 @@ impl EbpfPlatform for LinuxPlatform {
                         can_be_zero: false,
                     },
                 ],
+                Some(reg1),
             )),
             LINUX_BUILTIN_CALL_MEMCMP => Some(builtin_call(
                 "memcmp",
@@ -980,6 +1345,7 @@ impl EbpfPlatform for LinuxPlatform {
                         can_be_zero: false,
                     },
                 ],
+                None,
             )),
             LINUX_BUILTIN_CALL_EXTERN_UNSPEC => Some(Call {
                 func: id,
@@ -1045,8 +1411,8 @@ impl EbpfPlatform for LinuxPlatform {
         record_size: usize,
         count: usize,
         options: &EbpfVerifierOptions,
-    ) {
-        parse_maps_section_linux(descriptors, data, record_size, count, options);
+    ) -> Result<(), UnmarshalError> {
+        parse_maps_section_linux(descriptors, data, record_size, count, options)
     }
 
     fn resolve_inner_map_references(
@@ -1065,7 +1431,7 @@ impl EbpfPlatform for LinuxPlatform {
     }
 
     fn sock_common_layout(&self) -> Option<&'static EbpfStructDescriptor> {
-        Some(&spec_type_descriptors::BPF_SOCK_COMMON_LAYOUT)
+        Some(&descr::BPF_SOCK_COMMON_LAYOUT)
     }
 
     fn supported_conformance_groups(&self) -> u32 {
@@ -1081,7 +1447,7 @@ mod tests {
     fn test_cgroup_sock_addr_prefixes_map_to_sock_addr_program_type() {
         for section in [
             "cgroup/bind4",
-            "cgroup/post_bind6",
+            "cgroup/sendmsg6",
             "cgroup/connect6",
             "cgroup/recvmsg4",
             "cgroup/getpeername6",

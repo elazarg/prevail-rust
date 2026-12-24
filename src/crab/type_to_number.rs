@@ -9,8 +9,6 @@
 //! Combines a TypeDomain (type information) with a NumAbsDomain (numeric values)
 //! to form the core abstract domain for eBPF verification.
 
-use std::collections::BTreeMap;
-
 use crate::arith::linear_expression::LinearExpression;
 use crate::arith::variable::Variable;
 use crate::crab::add_bottom::NumAbsDomain;
@@ -37,11 +35,15 @@ pub struct RegPack {
     pub shared_offset: Variable,
     pub stack_offset: Variable,
     pub shared_region_size: Variable,
+    /// What the program may do with the region, as an `EbpfMapAccess` value.
+    pub shared_access: Variable,
     pub stack_numeric_size: Variable,
     pub socket_offset: Variable,
     pub btf_id_offset: Variable,
     pub alloc_mem_offset: Variable,
     pub alloc_mem_size: Variable,
+    /// The label of the function a `T_FUNC` register points to.
+    pub func_offset: Variable,
 }
 
 impl RegPack {
@@ -63,6 +65,8 @@ impl RegPack {
             DataKind::BtfIdOffsets => self.btf_id_offset,
             DataKind::AllocMemOffsets => self.alloc_mem_offset,
             DataKind::AllocMemSizes => self.alloc_mem_size,
+            DataKind::SharedAccesses => self.shared_access,
+            DataKind::FuncOffsets => self.func_offset,
             DataKind::Types => panic!("RegPack does not hold Types; use reg_type()"),
         }
     }
@@ -87,6 +91,8 @@ pub fn reg_pack(r: &Reg, registry: &VariableRegistry) -> RegPack {
         btf_id_offset: registry.reg_ref(DataKind::BtfIdOffsets, i),
         alloc_mem_offset: registry.reg_ref(DataKind::AllocMemOffsets, i),
         alloc_mem_size: registry.reg_ref(DataKind::AllocMemSizes, i),
+        shared_access: registry.reg_ref(DataKind::SharedAccesses, i),
+        func_offset: registry.reg_ref(DataKind::FuncOffsets, i),
     }
 }
 
@@ -106,19 +112,23 @@ pub fn type_to_kinds(te: TypeEncoding) -> &'static [DataKind] {
         TypeEncoding::TMap => &[DataKind::MapFds],
         TypeEncoding::TMapPrograms => &[DataKind::MapFdPrograms],
         TypeEncoding::TPacket => &[DataKind::PacketOffsets],
-        TypeEncoding::TShared => &[DataKind::SharedOffsets, DataKind::SharedRegionSizes],
+        TypeEncoding::TShared => &[
+            DataKind::SharedOffsets,
+            DataKind::SharedRegionSizes,
+            DataKind::SharedAccesses,
+        ],
         TypeEncoding::TStack => &[DataKind::StackOffsets, DataKind::StackNumericSizes],
         TypeEncoding::TSocket => &[DataKind::SocketOffsets],
         TypeEncoding::TBtfId => &[DataKind::BtfIdOffsets],
         TypeEncoding::TAllocMem => &[DataKind::AllocMemOffsets, DataKind::AllocMemSizes],
-        TypeEncoding::TFunc => &[],
+        TypeEncoding::TFunc => &[DataKind::FuncOffsets],
         TypeEncoding::TNum => &[DataKind::Svalues],
         TypeEncoding::TUninit => &[],
     }
 }
 
 /// All type encodings that have associated kinds.
-const TYPES_WITH_KINDS: [TypeEncoding; 10] = [
+const TYPES_WITH_KINDS: [TypeEncoding; 11] = [
     TypeEncoding::TCtx,
     TypeEncoding::TMap,
     TypeEncoding::TMapPrograms,
@@ -129,6 +139,7 @@ const TYPES_WITH_KINDS: [TypeEncoding; 10] = [
     TypeEncoding::TBtfId,
     TypeEncoding::TAllocMem,
     TypeEncoding::TNum,
+    TypeEncoding::TFunc,
 ];
 
 /// Map a type encoding to its primary kind variable, if any.
@@ -264,18 +275,71 @@ impl TypeToNumDomain {
         self.types.join_assign(&other.types);
     }
 
-    pub fn meet(&self, other: &TypeToNumDomain) -> TypeToNumDomain {
-        if let Some(type_inv) = self.types.meet(&other.types) {
-            TypeToNumDomain {
-                types: type_inv,
-                values: self.values.meet(&other.values),
-            }
-        } else {
-            TypeToNumDomain {
-                types: TypeDomain::top(),
-                values: NumAbsDomain::bottom(),
+    /// Type-aware meet.
+    ///
+    /// Kind variables of types absent from the resulting type set are havocked in
+    /// both operands first, so that a value held for a ruled-out alternative cannot
+    /// refute the remaining ones. Kind variables of a type that remains one of
+    /// several alternatives keep only the intersection of their intervals: in a
+    /// state of another alternative each operand may hold them at a different value,
+    /// so conjoining the relations they take part in could refute a state that both
+    /// operands contain.
+    pub fn meet(
+        &self,
+        other: &TypeToNumDomain,
+        registry: &mut VariableRegistry,
+    ) -> TypeToNumDomain {
+        let Some(types) = self.types.meet(&other.types) else {
+            return TypeToNumDomain::bottom();
+        };
+        let mut res = TypeToNumDomain {
+            types,
+            values: self.values.clone(),
+        };
+        let mut other_values = other.values.clone();
+        // A kind variable whose type did not survive the meet is meaningless in the
+        // result: whatever either operand says about it describes an alternative that
+        // no longer exists. Forget it on both sides before the numeric meet, so that it
+        // can neither drive the meet to bottom nor be read as a fact about a type that
+        // remains.
+        for v in res.get_nonexistent_kind_variables(registry) {
+            res.values.havoc(v);
+            other_values.havoc(v);
+        }
+        // A kind variable of a type that is one of several alternatives is free in the
+        // states of the other alternatives, so the operands may hold it at different
+        // values there, each related to variables that are always meaningful; conjoining
+        // those relations would refute states that both operands contain. Keep only the
+        // intersection of its intervals, as join does: an interval alone cannot constrain
+        // another variable, and an empty intersection rules out the alternative, not the
+        // state.
+        let mut alternative_intervals: Vec<(Variable, Interval)> = Vec::new();
+        for type_var in res.types.variables() {
+            for &te in &TYPES_WITH_KINDS {
+                if res.types.entail_type(type_var, te)
+                    || !res.types.may_have_type_var(type_var, te, registry)
+                {
+                    continue;
+                }
+                for &kind in type_to_kinds(te) {
+                    let var = registry.kind_var(kind, type_var);
+                    let interval = res
+                        .values
+                        .eval_interval_var(var, registry)
+                        .meet(&other_values.eval_interval_var(var, registry));
+                    if !interval.is_bottom() && !interval.is_top() {
+                        alternative_intervals.push((var, interval));
+                    }
+                    res.values.havoc(var);
+                    other_values.havoc(var);
+                }
             }
         }
+        res.values = res.values.meet(&other_values);
+        for (var, interval) in &alternative_intervals {
+            res.values.set(*var, interval, registry);
+        }
+        res
     }
 
     pub fn widen(
@@ -291,11 +355,21 @@ impl TypeToNumDomain {
         }
     }
 
-    pub fn narrow(&self, other: &TypeToNumDomain) -> TypeToNumDomain {
-        TypeToNumDomain {
+    pub fn narrow(
+        &self,
+        other: &TypeToNumDomain,
+        registry: &mut VariableRegistry,
+    ) -> TypeToNumDomain {
+        let mut res = TypeToNumDomain {
             types: self.types.narrow(&other.types),
             values: self.values.narrow(&other.values),
+        };
+        // As in meet: narrowing the type sets must take the kind variables of the
+        // removed types with it.
+        for v in res.get_nonexistent_kind_variables(registry) {
+            res.values.havoc(v);
         }
+        res
     }
 
     // ========================================================================
@@ -400,21 +474,23 @@ impl TypeToNumDomain {
         }
         let mut res = TypeToNumDomain::bottom();
         let valid_types = self.types.iterate_types(reg, registry);
-        // Collect type-to-kinds for valid types.
-        let valid_type_kinds: BTreeMap<i32, Vec<DataKind>> = valid_types
-            .iter()
-            .map(|&t| (t as i32, type_to_kinds(t).to_vec()))
-            .collect();
         for &te in &valid_types {
             let mut tmp = self.clone();
             let type_var = reg_type(reg, registry);
             tmp.types.restrict_to(type_var, TypeSet::singleton(te));
-            // Havoc kind variables for other types.
-            for (&other_type, kinds) in &valid_type_kinds {
-                if other_type != te as i32 {
-                    for &kind in kinds {
-                        let v = registry.kind_var(kind, type_var);
-                        tmp.values.havoc(v);
+            // This changed the type variable of reg, and of every variable known to have
+            // the same type as reg. Forget the kind variables of the types they lost.
+            for &other_type in &valid_types {
+                if other_type == te {
+                    continue;
+                }
+                for v in self.types.variables_with_type(other_type) {
+                    if tmp.types.may_have_type_var(v, other_type, registry) {
+                        continue;
+                    }
+                    for &kind in type_to_kinds(other_type) {
+                        let kind_var = registry.kind_var(kind, v);
+                        tmp.values.havoc(kind_var);
                     }
                 }
             }
@@ -550,12 +626,14 @@ impl TypeToNumDomain {
         self.values.havoc(r.packet_offset);
         self.values.havoc(r.shared_offset);
         self.values.havoc(r.shared_region_size);
+        self.values.havoc(r.shared_access);
         self.values.havoc(r.stack_offset);
         self.values.havoc(r.stack_numeric_size);
         self.values.havoc(r.socket_offset);
         self.values.havoc(r.btf_id_offset);
         self.values.havoc(r.alloc_mem_offset);
         self.values.havoc(r.alloc_mem_size);
+        self.values.havoc(r.func_offset);
     }
 
     /// Havoc all register values except the type.
@@ -604,5 +682,155 @@ impl std::fmt::Display for TypeToNumDomain {
         } else {
             write!(f, "{}{}", self.types, self.values)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arith::linear_expression::LinearExpression;
+    use crate::arith::number::Number;
+    use crate::crab::interval::Interval;
+    use crate::crab::type_encoding::{T_CTX, T_NUM};
+
+    const R0: Reg = Reg { v: 0 };
+    const R1: Reg = Reg { v: 1 };
+
+    /// Both orders of the meet, which must agree.
+    fn meets(
+        a: &TypeToNumDomain,
+        b: &TypeToNumDomain,
+        reg: &mut VariableRegistry,
+    ) -> [TypeToNumDomain; 2] {
+        [a.meet(b, reg), b.meet(a, reg)]
+    }
+
+    /// r0 is either a number or a pointer to the context.
+    fn num_or_ctx(reg: &mut VariableRegistry) -> TypeToNumDomain {
+        let mut dom = TypeToNumDomain::new();
+        let r0_type = reg_type(&R0, reg);
+        dom.types.restrict_to(r0_type, TypeSet::of(&[T_NUM, T_CTX]));
+        dom
+    }
+
+    /// r0 is either the number 0 or a pointer to the start of the context.
+    fn zero_or_ctx(reg: &mut VariableRegistry) -> TypeToNumDomain {
+        let mut dom = num_or_ctx(reg);
+        let pack = reg_pack(&R0, reg);
+        dom.values.assign_i64(pack.svalue, 0, reg);
+        dom.values.assign_i64(pack.ctx_offset, 0, reg);
+        dom
+    }
+
+    /// r0 is a pointer to the start of the context.
+    fn ctx(reg: &mut VariableRegistry) -> TypeToNumDomain {
+        let mut dom = TypeToNumDomain::new();
+        dom.assign_type_encoding(&R0, T_CTX, reg);
+        let pack = reg_pack(&R0, reg);
+        dom.values.assign_i64(pack.ctx_offset, 0, reg);
+        dom
+    }
+
+    #[test]
+    fn meet_keeps_only_the_interval_of_a_kind_value_of_a_type_alternative() {
+        let mut registry = VariableRegistry::new();
+        let reg = &mut registry;
+        let (alt, num) = (reg_pack(&R0, reg), reg_pack(&R1, reg));
+        let range = Interval::from_i64_pair(-4096, 8);
+
+        // r0.svalue describes r0 only where it is a number, so both operands contain "r0 is a ctx
+        // pointer, r1 is -4096": the first with r0.svalue=0, the second with r0.svalue=4104.
+        let mut related = num_or_ctx(reg);
+        related.assign_type_encoding(&R1, T_NUM, reg);
+        related.values.set(num.svalue, &range, reg);
+        let shifted = LinearExpression::from(num.svalue).plus_constant(&Number::from(4096i64));
+        related.values.assign_expr(alt.svalue, &shifted, reg);
+
+        let mut constant = num_or_ctx(reg);
+        constant.assign_type_encoding(&R1, T_NUM, reg);
+        constant.values.set(num.svalue, &range, reg);
+        constant.values.assign_i64(alt.svalue, 4104, reg);
+
+        for res in meets(&related, &constant, reg) {
+            let value = res.values.eval_interval_var(alt.svalue, reg);
+            assert_eq!(value, Interval::from_i64(4104));
+            assert_eq!(res.values.eval_interval_var(num.svalue, reg), range);
+        }
+
+        // Disjoint intervals rule out the number alternative, not the ctx pointer.
+        constant.values.assign_i64(alt.svalue, 4105, reg);
+        for res in meets(&related, &constant, reg) {
+            assert!(!res.is_bottom());
+            assert_eq!(res.values.eval_interval_var(num.svalue, reg), range);
+        }
+
+        // Once the type is certain, the variable means the same in both operands.
+        constant.values.assign_i64(alt.svalue, 4104, reg);
+        related.assign_type_encoding(&R0, T_NUM, reg);
+        for res in meets(&related, &constant, reg) {
+            assert_eq!(res.types.get_type(&R0, reg), Some(T_NUM));
+            let value = res.values.eval_interval_var(num.svalue, reg);
+            assert_eq!(value, Interval::from_i64(8));
+        }
+    }
+
+    /// The number alternative of one operand is dead in the other: what is known about it describes no
+    /// state of the meet, and must neither survive nor refute it.
+    #[test]
+    fn meet_forgets_kind_values_of_removed_types() {
+        let mut registry = VariableRegistry::new();
+        let reg = &mut registry;
+        let pack = reg_pack(&R0, reg);
+        for stale in [None, Some(1), Some(4096)] {
+            let mut pointer = ctx(reg);
+            if let Some(value) = stale {
+                pointer.values.assign_i64(pack.svalue, value, reg);
+            }
+            let either = zero_or_ctx(reg);
+            for res in meets(&either, &pointer, reg) {
+                assert!(!res.is_bottom());
+                assert_eq!(res.types.get_type(&R0, reg), Some(T_CTX));
+                let offset = res.values.eval_interval_var(pack.ctx_offset, reg);
+                assert_eq!(offset, Interval::from_i64(0));
+                assert!(res.values.eval_interval_var(pack.svalue, reg).is_top());
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_forgets_kind_values_of_removed_types() {
+        let mut registry = VariableRegistry::new();
+        let reg = &mut registry;
+        let pack = reg_pack(&R0, reg);
+        let pointer = ctx(reg);
+        let res = zero_or_ctx(reg).narrow(&pointer, reg);
+        assert_eq!(res.types.get_type(&R0, reg), Some(T_CTX));
+        let offset = res.values.eval_interval_var(pack.ctx_offset, reg);
+        assert_eq!(offset, Interval::from_i64(0));
+        assert!(res.values.eval_interval_var(pack.svalue, reg).is_top());
+    }
+
+    #[test]
+    fn join_over_types_forgets_kind_values_of_all_registers_sharing_the_type() {
+        let mut registry = VariableRegistry::new();
+        let reg = &mut registry;
+        let pack = reg_pack(&R1, reg);
+        let mut dom = zero_or_ctx(reg);
+        dom.assign_reg(&R1, &R0, reg);
+        assert!(dom.types.same_type(&R0, &R1, reg));
+
+        let res = dom.join_over_types(&R0, reg, |state, te, reg| {
+            assert_eq!(state.types.get_type(&R1, reg), Some(te));
+            let is_unknown = |v| state.values.eval_interval_var(v, reg).is_top();
+            assert_eq!(is_unknown(pack.svalue), te != T_NUM);
+            assert_eq!(is_unknown(pack.ctx_offset), te != T_CTX);
+            if te == T_NUM {
+                state.set_to_bottom();
+            }
+        });
+        assert_eq!(res.types.get_type(&R1, reg), Some(T_CTX));
+        let offset = res.values.eval_interval_var(pack.ctx_offset, reg);
+        assert_eq!(offset, Interval::from_i64(0));
+        assert!(res.values.eval_interval_var(pack.svalue, reg).is_top());
     }
 }

@@ -23,6 +23,20 @@ pub struct KsymBtfId {
 
 /// Trait abstracting platform-specific eBPF behavior.
 ///
+/// What the safety of a program rests on is stated by the platform, here and in the types
+/// that these functions return. An attribute that can be put as something a program may do
+/// is put that way and defaults to false, so that what a platform does not grant is refused.
+///
+/// Some attributes cannot be put that way, since they describe a hazard or a limit that only
+/// some programs, maps or helpers have. Left out, they mean that there is none, and nothing
+/// reports the omission. A platform must set them wherever they apply:
+/// - `EbpfProgramType`: `is_sleepable`, `return_range`;
+/// - `EbpfMapType`: `is_array`, `one_per_program`;
+/// - `EbpfMapDescriptor`: `program_access`;
+/// - `HelperPrototype`: `reallocate_packet`, `zero_args_mask`, `allowed_map_types`,
+///   `modifies_map`. The verifier does not read `might_sleep` and `unsupported`: they are
+///   there for the platform's own `is_helper_usable` to act on.
+///
 /// The C++ code uses a struct of function pointers (`ebpf_platform_t`).
 /// In Rust we model this as a trait so that different platforms (Linux,
 /// Windows, mock/test) can provide their own implementations.
@@ -82,7 +96,9 @@ pub trait EbpfPlatform {
         Err("kfunc resolution is unavailable on this platform".to_string())
     }
 
-    /// Size of a single record in the legacy "maps" ELF section.
+    /// Size of the platform's own record in the "maps" section of an ELF file. The ELF
+    /// reader does not use it: the record size of a section follows from the section's
+    /// symbols.
     fn map_record_size(&self) -> usize;
 
     /// Parse legacy map records from the raw "maps" section data.
@@ -93,7 +109,7 @@ pub trait EbpfPlatform {
         record_size: usize,
         count: usize,
         options: &EbpfVerifierOptions,
-    );
+    ) -> Result<(), UnmarshalError>;
 
     /// Resolve inner map references after all maps have been parsed.
     fn resolve_inner_map_references(
@@ -111,6 +127,27 @@ pub trait EbpfPlatform {
     /// T_SOCKET loads. Platforms that do not model socket access return `None`.
     fn sock_common_layout(&self) -> Option<&'static EbpfStructDescriptor> {
         None
+    }
+
+    /// Whether the runtime runs a load or store through the context as it is written, on
+    /// memory that is laid out as the context descriptor says. A program type without a layout
+    /// may then load from anywhere within its context, and store there if it is `ctx_writable`.
+    /// One with a layout is held to it all the same.
+    ///
+    /// A runtime that does not, such as Linux, replaces each load and store by an access to
+    /// whatever backs the field at the instruction's offset. It does so once per instruction,
+    /// and sees only the offset in the instruction. So unless this is set, the checker requires
+    /// that
+    /// - the access is one that a field of `EbpfProgramType::ctx_layout` admits; without a
+    ///   layout, none is;
+    /// - the base register holds the context at offset zero, since the runtime does not see its
+    ///   offset;
+    /// - a base that is the context in one reachable state is the context in all of them, and
+    ///   likewise for a socket, whose accesses are replaced the same way;
+    /// - an atomic instruction does not target the context, since only plain loads and stores
+    ///   are replaced.
+    fn runs_ctx_access_as_written(&self) -> bool {
+        false
     }
 
     /// Bitmask of supported BPF conformance groups.

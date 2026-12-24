@@ -5,7 +5,7 @@
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use prevail::ir::unmarshal::unmarshal;
-use prevail::linux::linux_platform::LinuxPlatform;
+use prevail::linux::linux_platform::{LinuxPlatform, UNKNOWN_PROGRAM_TYPE_NAME};
 use prevail::spec::config::EbpfVerifierOptions;
 use prevail::spec::ebpf_base::EbpfCtxDescriptor;
 use prevail::spec::type_descriptors::{EbpfProgramType, ProgramInfo};
@@ -51,15 +51,22 @@ fuzz_target!(|input: FuzzInput| {
         program_type: EbpfProgramType {
             name: "fuzz".to_string(),
             ctx_descriptor: Some(&CTX_DESC),
-            platform_specific_data: 0,
-            section_prefixes: vec![],
-            is_privileged: false,
-            is_sleepable: false,
+            // Grant what a program type can grant, and let the context be memory: a refusal ends
+            // the run before it gets to the rest of the program.
+            ctx_writable: true,
+            legacy_packet_access: true,
+            packet_writable: true,
+            ..Default::default()
         },
+        runs_ctx_access_as_written: true,
         ..ProgramInfo::default()
     };
 
-    let platform = LinuxPlatform::new();
+    let mut platform = LinuxPlatform::new();
+    platform.set_program_type(&EbpfProgramType {
+        name: UNKNOWN_PROGRAM_TYPE_NAME.to_string(),
+        ..info.program_type.clone()
+    });
     let opts = EbpfVerifierOptions::default();
     let mut notes = Vec::new();
     let _ = unmarshal(&insts, &mut notes, &info, &platform, &opts);

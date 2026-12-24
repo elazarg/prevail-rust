@@ -10,7 +10,7 @@ use std::cell::Cell;
 use super::graph::Graph;
 use super::graph_views::{GraphRev, ReadableGraph};
 use super::heap::WeightHeap;
-use super::{VertId, VertSet, Weight};
+use super::{VertId, VertSet, Weight, derived_weight};
 
 use crate::arith::number::Number;
 
@@ -39,7 +39,6 @@ const BF_QUEUED: i32 = 2;
 
 /// Reusable temporary storage for graph algorithms.
 pub struct ScratchSpace {
-    edge_marks: Vec<u8>,
     dual_queue: Vec<VertId>,
     vert_marks: Vec<i32>,
     stability: Vec<u8>,
@@ -57,7 +56,6 @@ pub struct ScratchSpace {
 impl ScratchSpace {
     pub fn new() -> Self {
         ScratchSpace {
-            edge_marks: Vec::new(),
             dual_queue: Vec::new(),
             vert_marks: Vec::new(),
             stability: Vec::new(),
@@ -83,7 +81,6 @@ impl ScratchSpace {
             new_sz *= 2;
         }
 
-        self.edge_marks.resize(new_sz * new_sz, 0);
         self.dual_queue.resize(2 * new_sz, 0);
         self.vert_marks.resize(new_sz, 0);
         self.stability.resize(new_sz, 0);
@@ -183,13 +180,20 @@ pub fn graph_widen(l: &dyn ReadableGraph, r: &dyn ReadableGraph, unstable: &mut 
 /// Apply a batch of edge updates to the graph.
 pub fn apply_delta(g: &mut Graph, delta: &EdgeVector) {
     for (s, d, w) in delta {
-        g.set_edge(*s, *w, *d);
+        if let Some(derived) = derived_weight(*w) {
+            g.set_edge(*s, derived, *d);
+        }
     }
 }
 
-/// Tighten edge `s -> d` to `w` if that improves on the current edge (or add
-/// it if absent). Returns whether the edge was updated/added.
-fn relax(g: &mut Graph, s: VertId, d: VertId, w: Weight) -> bool {
+/// Tighten edge `s -> d` to the derived weight `sum` if that improves on the
+/// current edge (or add it if absent). Returns whether the edge was
+/// updated/added; a sum not worth storing (see `derived_weight`) changes
+/// nothing.
+fn relax(g: &mut Graph, s: VertId, d: VertId, sum: Weight) -> bool {
+    let Some(w) = derived_weight(sum) else {
+        return false;
+    };
     match g.lookup_mut(s, d) {
         Some(pw) if *pw <= w => false,
         Some(pw) => {
@@ -365,6 +369,12 @@ fn dijkstra_build_heap<'a>(
 }
 
 /// Chromatic Dijkstra for `close_after_meet`.
+///
+/// `colour_succs[2 * v]` holds the successors of `v` over `E_LEFT` edges and
+/// `colour_succs[2 * v + 1]` those over `E_RIGHT` edges; every other edge of
+/// `g` has both colours. The colour of an edge is thus implied by the list it
+/// is taken from, so no per-edge storage (quadratic in the vertex count) is
+/// needed.
 fn chromatic_dijkstra(
     scratch: &mut ScratchSpace,
     g: &dyn ReadableGraph,
@@ -373,14 +383,18 @@ fn chromatic_dijkstra(
     src: VertId,
     out: &mut Vec<(VertId, Weight)>,
 ) {
-    let sz = g.size();
-    if sz == 0 {
+    if g.size() == 0 {
         return;
     }
     let init_succs = dijkstra_init(scratch, g, p, src);
     for (dest, _) in &init_succs {
-        scratch.vert_marks[*dest as usize] =
-            scratch.edge_marks[sz * src as usize + *dest as usize] as i32;
+        scratch.vert_marks[*dest as usize] = (E_LEFT | E_RIGHT) as i32;
+    }
+    for &dest in &colour_succs[2 * src as usize] {
+        scratch.vert_marks[dest as usize] = E_LEFT as i32;
+    }
+    for &dest in &colour_succs[2 * src as usize + 1] {
+        scratch.vert_marks[dest as usize] = E_RIGHT as i32;
     }
     let mut heap = dijkstra_build_heap(&scratch.dists, &init_succs);
 
@@ -399,18 +413,19 @@ fn chromatic_dijkstra(
             continue;
         }
 
-        let es_succs = if scratch.vert_marks[es as usize] == E_LEFT as i32 {
-            &colour_succs[2 * es as usize + 1]
+        // Continue only over edges of the other colour; every edge in that list
+        // carries its mark.
+        let (es_succs, es_succs_mark) = if scratch.vert_marks[es as usize] == E_LEFT as i32 {
+            (&colour_succs[2 * es as usize + 1], E_RIGHT as i32)
         } else {
-            &colour_succs[2 * es as usize]
+            (&colour_succs[2 * es as usize], E_LEFT as i32)
         };
         for &ed in es_succs {
             let v = es_cost + g.edge_val(es as VertId, ed) - p(ed);
             if scratch.dist_ts[ed as usize] != scratch.ts || v < scratch.dists[ed as usize].get() {
                 scratch.dists[ed as usize].set(v);
                 scratch.dist_ts[ed as usize] = scratch.ts;
-                scratch.vert_marks[ed as usize] =
-                    scratch.edge_marks[sz * es as usize + ed as usize] as i32;
+                scratch.vert_marks[ed as usize] = es_succs_mark;
 
                 if heap.in_heap(ed as i32) {
                     heap.decrease(ed as i32);
@@ -418,8 +433,7 @@ fn chromatic_dijkstra(
                     heap.insert(ed as i32);
                 }
             } else if v == scratch.dists[ed as usize].get() {
-                scratch.vert_marks[ed as usize] |=
-                    scratch.edge_marks[sz * es as usize + ed as usize] as i32;
+                scratch.vert_marks[ed as usize] |= es_succs_mark;
             }
         }
     }
@@ -675,7 +689,6 @@ pub fn close_after_meet(
                 E_RIGHT => colour_succs[2 * s as usize + 1].push(d),
                 _ => {}
             }
-            scratch.edge_marks[sz * s as usize + d as usize] = mark;
         }
     }
 

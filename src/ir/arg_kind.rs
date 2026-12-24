@@ -21,9 +21,8 @@ pub(crate) fn to_arg_single_kind(t: EbpfArgumentType) -> Option<ArgSingleKind> {
         EbpfArgumentType::PtrToMap | EbpfArgumentType::ConstPtrToMap => Some(MapFd),
         EbpfArgumentType::PtrToMapOfPrograms => Some(MapFdPrograms),
         EbpfArgumentType::PtrToMapKey => Some(PtrToMapKey),
-        EbpfArgumentType::PtrToMapValue | EbpfArgumentType::PtrToUninitMapValue => {
-            Some(PtrToMapValue)
-        }
+        EbpfArgumentType::PtrToMapValue => Some(PtrToMapValue),
+        EbpfArgumentType::PtrToUninitMapValue => Some(PtrToWritableMapValue),
         EbpfArgumentType::PtrToCtx | EbpfArgumentType::PtrToCtxOrNull => Some(PtrToCtx),
         EbpfArgumentType::PtrToFunc => Some(PtrToFunc),
         _ => None,
@@ -40,6 +39,9 @@ pub(crate) fn to_arg_pair_kind(t: EbpfArgumentType) -> Option<ArgPairKind> {
         | EbpfArgumentType::PtrToReadonlyMemOrNull => Some(PtrToReadableMem),
         EbpfArgumentType::PtrToWritableMem | EbpfArgumentType::PtrToWritableMemOrNull => {
             Some(PtrToWritableMem)
+        }
+        EbpfArgumentType::PtrToReadWriteMem | EbpfArgumentType::PtrToReadWriteMemOrNull => {
+            Some(PtrToReadWriteMem)
         }
         _ => None,
     }

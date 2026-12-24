@@ -17,7 +17,7 @@ use crate::crab::string_constraints::StringInvariant;
 use crate::crab::var_registry::VariableRegistry;
 use crate::ir::syntax::{Assertion, BinOp, Instruction, Reg, Value};
 use crate::spec::config::EbpfRuntimeConfig;
-use crate::spec::vm_isa::R10_STACK_POINTER;
+use crate::spec::vm_isa::{R0_RETURN_VALUE, R10_STACK_POINTER};
 
 // ============================================================================
 // Observation check types
@@ -413,7 +413,7 @@ impl AnalysisResult {
                 }
             }
             ObservationCheckMode::Consistent => {
-                if abstract_state.meet(&observed_state).is_bottom() {
+                if abstract_state.meet(&observed_state, registry).is_bottom() {
                     ObservationCheckResult {
                         ok: false,
                         message: "Observation contradicts invariant (meet is bottom)".to_string(),
@@ -727,7 +727,8 @@ impl AnalysisResult {
                 }
             }
             // Fallback: aggregate all assertions only when the failing one was
-            // not identified. When it was found but has no register deps (e.g.,
+            // not identified (the error relates several states, e.g. the base types
+            // of all copies of one memory instruction). When it was found but has no register deps (e.g.,
             // BoundedLoopCount), leave the seed empty so compute_slice_from_label
             // enters conservative mode.
             if !found_failing {
@@ -946,7 +947,11 @@ pub fn extract_assertion_registers(assertion: &Assertion) -> BTreeSet<Reg> {
     match assertion {
         Assertion::Comparable(c) => BTreeSet::from([c.r1, c.r2]),
         Assertion::Addable(a) => BTreeSet::from([a.ptr, a.num]),
-        Assertion::ValidDivisor(vd) => BTreeSet::from([vd.reg]),
+        Assertion::NonNull(nn) => BTreeSet::from([nn.reg]),
+        Assertion::ValidDivisor(vd) => match &vd.divisor {
+            Value::Reg(reg) => BTreeSet::from([*reg]),
+            Value::Imm(_) => BTreeSet::new(),
+        },
         Assertion::ValidAccess(va) => {
             let mut regs = BTreeSet::from([va.reg]);
             if let Value::Reg(r) = &va.width {
@@ -963,6 +968,8 @@ pub fn extract_assertion_registers(assertion: &Assertion) -> BTreeSet<Reg> {
         Assertion::ZeroCtxOffset(zco) => BTreeSet::from([zco.reg]),
         Assertion::BoundedLoopCount(_) => BTreeSet::new(),
         Assertion::ValidArgZero(vaz) => BTreeSet::from([vaz.reg]),
+        Assertion::ValidArgNonNull(vann) => BTreeSet::from([vann.reg]),
+        Assertion::ValidReturnValue(_) => BTreeSet::from([R0_RETURN_VALUE]),
         Assertion::ValidMapType(vmt) => BTreeSet::from([vmt.map_fd_reg]),
     }
 }
@@ -1078,6 +1085,7 @@ mod tests {
             width: Value::Imm(Imm { v: 8 }),
             or_null: false,
             access_type: AccessType::Read,
+            sign_extending: false,
         });
         let regs = extract_assertion_registers(&assertion);
         assert!(regs.contains(&Reg { v: 1 }));
@@ -1098,7 +1106,7 @@ mod tests {
     #[test]
     fn extract_assertion_regs_valid_divisor() {
         let assertion = Assertion::ValidDivisor(ValidDivisor {
-            reg: Reg { v: 3 },
+            divisor: Value::Reg(Reg { v: 3 }),
             is_signed: false,
             is64: true,
         });
@@ -1110,6 +1118,7 @@ mod tests {
     fn extract_assertion_regs_bounded_loop_count() {
         let assertion = Assertion::BoundedLoopCount(BoundedLoopCount {
             name: Label::new(0),
+            limit: 100_000,
         });
         let regs = extract_assertion_registers(&assertion);
         assert!(regs.is_empty());

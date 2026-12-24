@@ -49,6 +49,14 @@ impl AnalysisState {
 
 /// Load, analyze with deps collection, and return full state.
 fn analyze_with_deps(filename: &str, section: &str) -> AnalysisState {
+    analyze_sample(filename, section, false)
+}
+
+/// Analyze a sample. One written for a context of its own, which no Linux program type has, is
+/// analyzed with `context_is_memory`: as on a platform that runs context accesses as written, where a
+/// context without a layout is memory and loads from it yield numbers. On Linux itself such a program
+/// is rejected at its first load from the context.
+fn analyze_sample(filename: &str, section: &str, context_is_memory: bool) -> AnalysisState {
     let resolved = path_config::upstream_ebpf_sample_path(filename);
     let opts = EbpfVerifierOptions {
         mock_map_fds: true,
@@ -73,6 +81,10 @@ fn analyze_with_deps(filename: &str, section: &str) -> AnalysisState {
     platform.set_program_type(&raw_prog.info.program_type);
 
     let mut info = raw_prog.info.clone();
+    if context_is_memory {
+        info.runs_ctx_access_as_written = true;
+        info.program_type.ctx_layout = None;
+    }
     let insts = &raw_prog.prog;
 
     let mut notes = Vec::new();
@@ -89,7 +101,7 @@ fn analyze_with_deps(filename: &str, section: &str) -> AnalysisState {
         platform: &platform,
     };
     let mut registry = VariableRegistry::new();
-    let result = fwd_analyzer::analyze(&program, &ctx, &mut registry);
+    let result = fwd_analyzer::analyze(&program, &ctx, &mut registry).expect("analysis failed");
 
     AnalysisState {
         result,
@@ -272,7 +284,8 @@ fn empty_seed_includes_failing_label() {
     }
 }
 
-/// loop.o contains two unrelated out-of-bounds stack accesses, one per loop.
+/// loop.o contains two unrelated out-of-bounds stack accesses, one per loop. Its context is a struct
+/// of its own.
 #[test]
 fn loop_reports_all_independent_failures() {
     let sample = "build/loop.o";
@@ -280,7 +293,7 @@ fn loop_reports_all_independent_failures() {
         eprintln!("SKIP: sample file not found: {sample}");
         return;
     }
-    let slices = analyze_with_deps(sample, "test_md").compute_slices();
+    let slices = analyze_sample(sample, "test_md", true).compute_slices();
 
     assert_eq!(slices.len(), 2);
     assert_ne!(slices[0].failing_label, slices[1].failing_label);
@@ -294,7 +307,7 @@ fn print_failure_slices_renders_section_per_failure() {
         eprintln!("SKIP: sample file not found: {sample}");
         return;
     }
-    let mut state = analyze_with_deps(sample, "test_md");
+    let mut state = analyze_sample(sample, "test_md", true);
     let slices = state.compute_slices();
     assert_eq!(slices.len(), 2);
 

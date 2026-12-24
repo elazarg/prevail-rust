@@ -249,16 +249,16 @@ fn test_unmarshal_lddw_rejects_reserved_next_imm_fields_for_pseudo_modes() {
     }
 }
 
+/// The body of a callback is not analyzed, so a helper that takes one is refused rather than accepted
+/// with the callback unchecked.
 #[test]
-fn test_make_call_supports_ptr_to_func_for_bpf_loop() {
+fn test_make_call_refuses_a_helper_that_takes_a_callback() {
     let platform = LinuxPlatform::new();
     let call = make_call_result(181, &platform).expect("bpf_loop helper must resolve");
-    assert!(call.is_supported);
-    assert!(
-        call.contract
-            .singles
-            .iter()
-            .any(|arg| arg.kind == ArgSingleKind::PtrToFunc && arg.reg.v == 2)
+    assert!(!call.is_supported);
+    assert_eq!(
+        &*call.unsupported_reason,
+        "helper takes a callback, and callback bodies are not analyzed: loop"
     );
 }
 
@@ -467,6 +467,7 @@ fn test_unmarshal_builtin_calls_only_when_relocation_gated() {
             width: Value::Reg(Reg { v: 3 }),
             or_null: false,
             access_type: AccessType::Write,
+            sign_extending: false,
         })
     }));
 }

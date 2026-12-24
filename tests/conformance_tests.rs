@@ -23,7 +23,9 @@ use prevail::fwd_analyzer;
 use prevail::ir::assembler::bpf_assemble;
 use prevail::ir::program::Program;
 use prevail::ir::unmarshal;
-use prevail::linux::linux_platform::LinuxPlatform;
+use prevail::linux::linux_platform::{
+    LinuxPlatform, UNKNOWN_PROGRAM_TYPE_NAME, conformance_groups,
+};
 use prevail::spec::config::EbpfRuntimeConfig;
 use prevail::spec::config::EbpfVerifierOptions;
 use prevail::spec::ebpf_base::EbpfCtxDescriptor;
@@ -258,10 +260,16 @@ fn run_conformance_test_case(data_file: &Path) -> ConformanceTestResult {
         section_prefixes: vec![],
         is_privileged: false,
         is_sleepable: false,
+        ctx_writable: true,
+        legacy_packet_access: true,
+        packet_writable: true,
+        ..Default::default()
     };
 
+    // The context that the test declares is memory.
     let mut info = ProgramInfo {
         program_type,
+        runs_ctx_access_as_written: true,
         ..ProgramInfo::default()
     };
 
@@ -279,8 +287,13 @@ fn run_conformance_test_case(data_file: &Path) -> ConformanceTestResult {
 
     // Build platform with callx support
     let mut platform = LinuxPlatform::new();
-    platform.conformance_groups |= 0x80; // callx
-    platform.set_program_type(&info.program_type);
+    platform.conformance_groups |= conformance_groups::CALLX;
+    // The test names no Linux program type. To the Linux helper tables it is a program of unknown type,
+    // which may call what some program type may.
+    platform.set_program_type(&EbpfProgramType {
+        name: UNKNOWN_PROGRAM_TYPE_NAME.to_string(),
+        ..info.program_type.clone()
+    });
 
     let options = EbpfVerifierOptions::default();
 
@@ -310,7 +323,8 @@ fn run_conformance_test_case(data_file: &Path) -> ConformanceTestResult {
 
     let mut registry = VariableRegistry::new();
 
-    let result = fwd_analyzer::analyze_with_entry(&prog, &pre_invariant, &ctx, &mut registry);
+    let result = fwd_analyzer::analyze_with_entry(&prog, &pre_invariant, &ctx, &mut registry)
+        .expect("analysis failed");
 
     ConformanceTestResult {
         success: !result.failed,

@@ -16,12 +16,13 @@ use crate::ir::syntax::{
     AccessType, Addable, ArgPair, ArgPairKind, ArgSingle, ArgSingleKind, Assertion, Assume, Atomic,
     AtomicOp, Bin, BinOp, BoundedLoopCount, BtfLineInfo, Call, CallBtf, CallLocal, Callx,
     Comparable, Condition, ConditionOp, Deref, Exit, FuncConstraint, Imm, IncrementLoopCounter,
-    Instruction, InstructionSeq, Jmp, LoadMapAddress, LoadMapFd, LoadPseudo, Mem, Packet, Reg,
-    TypeConstraint, Un, UnOp, Undefined, ValidAccess, ValidArgZero, ValidCallbackTarget,
-    ValidDivisor, ValidMapKeyValue, ValidMapType, ValidSize, ValidStore, Value, ZeroCtxOffset,
+    Instruction, InstructionSeq, Jmp, LoadMapAddress, LoadMapFd, LoadPseudo, Mem, NonNull, Packet,
+    Reg, TypeConstraint, Un, UnOp, Undefined, ValidAccess, ValidArgNonNull, ValidArgZero,
+    ValidCallbackTarget, ValidDivisor, ValidMapKeyValue, ValidMapType, ValidReturnValue, ValidSize,
+    ValidStore, Value, ZeroCtxOffset,
 };
 use crate::spec::type_descriptors::EbpfMapDescriptor;
-use crate::spec::vm_isa::AccessSize;
+use crate::spec::vm_isa::{AccessSize, R0_RETURN_VALUE};
 
 // ============================================================================
 // Basic Display impls
@@ -185,6 +186,7 @@ impl fmt::Display for ArgSingleKind {
             ArgSingleKind::MapFdPrograms => write!(f, "map_fd_programs"),
             ArgSingleKind::PtrToMapKey => write!(f, "map_key"),
             ArgSingleKind::PtrToMapValue => write!(f, "map_value"),
+            ArgSingleKind::PtrToWritableMapValue => write!(f, "out_map_value"),
             ArgSingleKind::PtrToSocket => write!(f, "socket"),
             ArgSingleKind::PtrToBtfId => write!(f, "btf_id"),
             ArgSingleKind::PtrToAllocMem => write!(f, "alloc_mem"),
@@ -202,6 +204,7 @@ impl fmt::Display for ArgPairKind {
         match self {
             ArgPairKind::PtrToReadableMem => write!(f, "mem"),
             ArgPairKind::PtrToWritableMem => write!(f, "out"),
+            ArgPairKind::PtrToReadWriteMem => write!(f, "inout"),
         }
     }
 }
@@ -373,9 +376,13 @@ impl fmt::Display for LoadPseudo {
         use crate::ir::syntax::PseudoAddressKind;
         match self.addr.kind {
             PseudoAddressKind::VariableAddr => {
-                write!(f, "{} = variable_addr {}", self.dst, self.addr.imm)
+                write!(f, "{} = variable_addr({})", self.dst, self.addr.imm)
             }
-            PseudoAddressKind::CodeAddr => write!(f, "{} = code_addr {}", self.dst, self.addr.imm),
+            PseudoAddressKind::CodeAddr => {
+                write!(f, "{} = code_addr({})", self.dst, self.addr.imm)
+            }
+            PseudoAddressKind::ExternAddr => write!(f, "{} = extern_addr", self.dst),
+            PseudoAddressKind::FuncAddr => write!(f, "{} = func_addr", self.dst),
             PseudoAddressKind::MapByIdx => {
                 write!(f, "{} = map_by_idx({})", self.dst, self.addr.imm)
             }
@@ -455,7 +462,8 @@ impl fmt::Display for Mem {
                 write!(
                     f,
                     "*(s{} *)({}{sign}{offset})",
-                    self.access.width, self.access.basereg
+                    self.access.width.bytes() * 8,
+                    self.access.basereg
                 )
             } else {
                 fmt_deref(&self.access, f)
@@ -493,9 +501,8 @@ impl fmt::Display for Assume {
 
 impl fmt::Display for IncrementLoopCounter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // In C++ this uses variable_registry->loop_counter(). We print a simpler
-        // representation that doesn't require a registry.
-        write!(f, "loop_counter({})++", self.name)
+        // The name `VariableRegistry::loop_counter` gives the variable, as the invariants show it.
+        write!(f, "pc[{}]++", self.name)
     }
 }
 
@@ -566,6 +573,7 @@ impl fmt::Display for ValidAccess {
         } else {
             write!(f, ", width={}) for ", self.width)?;
             match self.access_type {
+                AccessType::Read if self.sign_extending => write!(f, "sign-extending read"),
                 AccessType::Read => write!(f, "read"),
                 _ => write!(f, "write"),
             }
@@ -575,7 +583,7 @@ impl fmt::Display for ValidAccess {
 
 impl fmt::Display for BoundedLoopCount {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "pc[{}] < {}", self.name, BoundedLoopCount::LIMIT)
+        write!(f, "pc[{}] <= {}", self.name, self.limit)
     }
 }
 
@@ -589,6 +597,18 @@ impl fmt::Display for ValidSize {
 impl fmt::Display for ValidArgZero {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} == 0", self.reg)
+    }
+}
+
+impl fmt::Display for ValidArgNonNull {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} != 0", self.reg)
+    }
+}
+
+impl fmt::Display for ValidReturnValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{R0_RETURN_VALUE}.value in [{}, {}]", self.min, self.max)
     }
 }
 
@@ -615,6 +635,22 @@ impl fmt::Display for ValidMapKeyValue {
 
 impl fmt::Display for ZeroCtxOffset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.or_null {
+            // Each possible type is checked on its own paths: numbers must be null, contexts
+            // unshifted.
+            let of_type = |types| TypeConstraint {
+                reg: self.reg,
+                types,
+            };
+            return write!(
+                f,
+                "({} and {}.value == 0) or ({} and r{}.ctx_offset == 0)",
+                of_type(TypeGroup::Number),
+                self.reg,
+                of_type(TypeGroup::Ctx),
+                self.reg.v
+            );
+        }
         write!(f, "r{}.ctx_offset == 0", self.reg.v)
     }
 }
@@ -647,9 +683,18 @@ impl fmt::Display for Addable {
     }
 }
 
+impl fmt::Display for NonNull {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "non_null({})", self.reg)
+    }
+}
+
 impl fmt::Display for ValidDivisor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} != 0", reg_name(&self.reg, self.is64))
+        match &self.divisor {
+            Value::Reg(reg) => write!(f, "{} != 0", reg_name(reg, self.is64)),
+            Value::Imm(_) => write!(f, "{} != 0", self.divisor),
+        }
     }
 }
 
@@ -685,6 +730,7 @@ impl fmt::Display for Assertion {
         match self {
             Assertion::Comparable(x) => write!(f, "{x}"),
             Assertion::Addable(x) => write!(f, "{x}"),
+            Assertion::NonNull(x) => write!(f, "{x}"),
             Assertion::ValidDivisor(x) => write!(f, "{x}"),
             Assertion::ValidAccess(x) => write!(f, "{x}"),
             Assertion::ValidStore(x) => write!(f, "{x}"),
@@ -696,6 +742,8 @@ impl fmt::Display for Assertion {
             Assertion::ZeroCtxOffset(x) => write!(f, "{x}"),
             Assertion::BoundedLoopCount(x) => write!(f, "{x}"),
             Assertion::ValidArgZero(x) => write!(f, "{x}"),
+            Assertion::ValidArgNonNull(x) => write!(f, "{x}"),
+            Assertion::ValidReturnValue(x) => write!(f, "{x}"),
             Assertion::ValidMapType(x) => write!(f, "{x}"),
         }
     }
@@ -1177,7 +1225,8 @@ pub fn print_invariants_filtered(
                 // Check for gap between prev and current
                 let has_gap = bb
                     .into_iter()
-                    .any(|mid| mid > &prev_filtered_label && mid < label);
+                    .find(|mid| *mid > &prev_filtered_label)
+                    .is_some_and(|mid| mid < label);
                 if has_gap {
                     writeln!(out, "  ... skipped ...")?;
                 }
@@ -1529,6 +1578,7 @@ mod tests {
     fn test_display_exit() {
         let exit = Exit {
             stack_frame_prefix: Rc::from(""),
+            after_tail_call: false,
         };
         assert_eq!(format!("{exit}"), "exit");
     }
@@ -1569,6 +1619,11 @@ mod tests {
             is_signed: false,
         };
         assert_eq!(format!("{mem}"), "r1 = *(u32 *)(r10 - 4)");
+        let signed = Mem {
+            is_signed: true,
+            ..mem
+        };
+        assert_eq!(format!("{signed}"), "r1 = *(s32 *)(r10 - 4)");
     }
 
     #[test]
@@ -1720,13 +1775,14 @@ mod tests {
         let ilc = IncrementLoopCounter {
             name: Label::new_with_to(3, 7),
         };
-        assert_eq!(format!("{ilc}"), "loop_counter(3:7)++");
+        assert_eq!(format!("{ilc}"), "pc[3:7]++");
     }
 
     #[test]
     fn test_display_instruction_dispatch() {
         let ins = Instruction::Exit(Exit {
             stack_frame_prefix: Rc::from(""),
+            after_tail_call: false,
         });
         assert_eq!(format!("{ins}"), "exit");
     }
@@ -1736,7 +1792,7 @@ mod tests {
     #[test]
     fn test_display_valid_divisor() {
         let vd = ValidDivisor {
-            reg: Reg { v: 3 },
+            divisor: Value::Reg(Reg { v: 3 }),
             is_signed: false,
             is64: true,
         };
@@ -1748,7 +1804,7 @@ mod tests {
     #[test]
     fn test_display_valid_divisor_32bit() {
         let vd = ValidDivisor {
-            reg: Reg { v: 3 },
+            divisor: Value::Reg(Reg { v: 3 }),
             is_signed: false,
             is64: false,
         };
@@ -1790,7 +1846,10 @@ mod tests {
 
     #[test]
     fn test_display_func_constraint() {
-        let fc = FuncConstraint { reg: Reg { v: 1 } };
+        let fc = FuncConstraint {
+            reg: Reg { v: 1 },
+            call_stack_depth: 1,
+        };
         assert_eq!(format!("{fc}"), "r1.type is helper");
     }
 
@@ -1813,8 +1872,9 @@ mod tests {
     fn test_display_bounded_loop_count() {
         let blc = BoundedLoopCount {
             name: Label::new_with_to(3, 7),
+            limit: 100_000,
         };
-        assert_eq!(format!("{blc}"), "pc[3:7] < 100000");
+        assert_eq!(format!("{blc}"), "pc[3:7] <= 100000");
     }
 
     #[test]
@@ -1823,6 +1883,7 @@ mod tests {
             access_reg: Reg { v: 1 },
             map_fd_reg: Reg { v: 2 },
             key: true,
+            access_type: AccessType::Read,
         };
         assert_eq!(format!("{vmkv}"), "within(r1:key_size(r2))");
 
@@ -1830,6 +1891,7 @@ mod tests {
             access_reg: Reg { v: 1 },
             map_fd_reg: Reg { v: 2 },
             key: false,
+            access_type: AccessType::Read,
         };
         assert_eq!(format!("{vmkv2}"), "within(r1:value_size(r2))");
     }
@@ -1843,6 +1905,7 @@ mod tests {
             width: Value::Imm(Imm { v: 4 }),
             or_null: false,
             access_type: AccessType::Read,
+            sign_extending: false,
         };
         assert_eq!(format!("{va}"), "valid_access(r1.offset, width=4) for read");
     }
@@ -1856,6 +1919,7 @@ mod tests {
             width: Value::Imm(Imm { v: 4 }),
             or_null: false,
             access_type: AccessType::Write,
+            sign_extending: false,
         };
         assert_eq!(
             format!("{va}"),
@@ -1872,6 +1936,7 @@ mod tests {
             width: Value::Imm(Imm { v: 0 }),
             or_null: false,
             access_type: AccessType::Read,
+            sign_extending: false,
         };
         assert_eq!(
             format!("{va}"),
@@ -1926,7 +1991,7 @@ mod tests {
     #[test]
     fn test_display_assertion_dispatch() {
         let a = Assertion::ValidDivisor(ValidDivisor {
-            reg: Reg { v: 3 },
+            divisor: Value::Reg(Reg { v: 3 }),
             is_signed: false,
             is64: true,
         });
@@ -1955,6 +2020,7 @@ mod tests {
             inner_map_fd: -1,
             name: String::new(),
             is_inner_map_template: false,
+            program_access: Default::default(),
         };
         assert_eq!(
             format!("{desc}"),
@@ -1966,6 +2032,7 @@ mod tests {
     fn test_instruction_size_normal() {
         let ins = Instruction::Exit(Exit {
             stack_frame_prefix: Rc::from(""),
+            after_tail_call: false,
         });
         assert_eq!(instruction_size(&ins), 1);
     }
@@ -2024,6 +2091,7 @@ mod tests {
                 alloc_size_reg: None,
                 zero_args_mask: 0,
                 allowed_map_types: 0,
+                ..Default::default()
             },
             stack_frame_prefix: Rc::from(""),
         };
@@ -2116,6 +2184,7 @@ mod tests {
                 Label::new(1),
                 Instruction::Exit(Exit {
                     stack_frame_prefix: Rc::from(""),
+                    after_tail_call: false,
                 }),
                 None,
             ),
@@ -2136,6 +2205,7 @@ mod tests {
             width: Value::Imm(Imm { v: 4 }),
             or_null: true,
             access_type: AccessType::Read,
+            sign_extending: false,
         };
         assert_eq!(
             format!("{va}"),

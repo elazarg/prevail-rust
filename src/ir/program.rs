@@ -14,14 +14,14 @@ use crate::cfg::label::Label;
 use crate::cfg::wto::{CycleOrLabel, Wto};
 use crate::ir::assertions::get_assertions;
 use crate::ir::syntax::{
-    Assertion, Assume, Bin, BinOp, Call, CallKind, Condition, ConditionOp, Imm,
-    IncrementLoopCounter, Instruction, InstructionSeq, LoadMapAddress, LoadMapFd, LoadPseudo, Mem,
-    PseudoAddressKind, Un, UnOp, Undefined, Value,
+    Assertion, Assume, BinOp, Call, CallKind, Condition, ConditionOp, Exit, IncrementLoopCounter,
+    Instruction, InstructionSeq, LoadMapAddress, LoadMapFd, LoadPseudo, Mem, PseudoAddressKind, Un,
+    UnOp, Undefined,
 };
-use crate::ir::unmarshal::conformance_groups;
+use crate::ir::unmarshal::{conformance_groups, is_tail_call_return_type};
 use crate::platform::EbpfPlatform;
 use crate::spec::config::{EbpfRuntimeConfig, EbpfVerifierOptions};
-use crate::spec::type_descriptors::ProgramInfo;
+use crate::spec::type_descriptors::{EbpfMapDescriptor, EbpfMapValueType, ProgramInfo};
 
 /// Delimiter used between stack frame components in labels.
 const STACK_FRAME_DELIMITER: char = '/';
@@ -51,8 +51,7 @@ fn is_tail_call_helper(call: &Call, platform: &dyn EbpfPlatform) -> bool {
     if !platform.is_helper_usable(call.func) {
         return false;
     }
-    platform.get_helper_prototype(call.func).return_type
-        == crate::spec::ebpf_base::EbpfReturnType::IntegerOrNoReturnIfSucceed
+    is_tail_call_return_type(platform.get_helper_prototype(call.func).return_type)
 }
 
 fn is_tail_call_site(ins: &Instruction, platform: &dyn EbpfPlatform) -> bool {
@@ -65,8 +64,26 @@ fn is_tail_call_site(ins: &Instruction, platform: &dyn EbpfPlatform) -> bool {
     }
 }
 
+/// Why a tail call made by a function at `call_stack_depth` (1 for the entry function) is refused,
+/// if it is: its callers' frames hold `EbpfRuntimeConfig::TAIL_CALL_CALLER_STACK_LIMIT` bytes of
+/// stack or more.
+pub fn tail_call_stack_violation(
+    call_stack_depth: i32,
+    runtime: &EbpfRuntimeConfig,
+) -> Option<String> {
+    let caller_stack = runtime.caller_stack_size(call_stack_depth);
+    if caller_stack < EbpfRuntimeConfig::TAIL_CALL_CALLER_STACK_LIMIT {
+        return None;
+    }
+    Some(format!(
+        "tail call not allowed where the frames of the callers hold {caller_stack} bytes of stack \
+         (must be less than {})",
+        EbpfRuntimeConfig::TAIL_CALL_CALLER_STACK_LIMIT
+    ))
+}
+
 /// Iterative (explicit work-stack) rather than recursive on cycle-nesting depth.
-/// This runs unconditionally for every program via `validate_tail_call_chain_depth`,
+/// This runs unconditionally for every program via `pass_validate_tail_calls`,
 /// so a crafted deeply-nested CFG must not be able to overflow the stack here.
 fn collect_wto_labels(component: &CycleOrLabel, labels: &mut BTreeSet<Label>) {
     let mut stack = vec![component];
@@ -84,14 +101,27 @@ fn collect_wto_labels(component: &CycleOrLabel, labels: &mut BTreeSet<Label>) {
     }
 }
 
-/// Enforce a global upper bound on tail-call chain length by counting
-/// tail-call sites over the reachable maximal-SCC DAG.
-fn validate_tail_call_chain_depth(
+/// Pass: ValidateTailCalls
+/// Reads    : Program (CFG + instructions), Wto, platform, runtime configuration.
+/// Writes   : nothing.
+/// Throws   : `InvalidControlFlow` if the reachable tail-call chain exceeds the fixed limit, or if
+///            a reachable tail call is made where the callers' frames hold too much stack.
+/// Notes    : Together the two limits bound the stack of a chain of tail calls. A tail call
+///            replaces only the frame that makes it, so each call of the chain leaves the frames of
+///            its callers on the stack: at most `TAIL_CALL_CHAIN_LIMIT` times less than
+///            `TAIL_CALL_CALLER_STACK_LIMIT` bytes, on top of the `total_stack_size()` of the last
+///            program. A callx is checked when its helper id is known, by the `FuncConstraint`
+///            assertion.
+///            Counts tail-call sites along the longest path through the reachable maximal-SCC DAG
+///            so cycles do not inflate depth. Maximal SCCs are derived from WTO nesting: labels in
+///            the same outermost WTO cycle are mutually reachable and form one maximal SCC.
+fn pass_validate_tail_calls(
     prog: &Program,
     wto: &Wto,
     platform: &dyn EbpfPlatform,
+    runtime: &EbpfRuntimeConfig,
 ) -> Result<(), InvalidControlFlow> {
-    const TAIL_CALL_CHAIN_LIMIT: i32 = 33;
+    const TAIL_CALL_CHAIN_LIMIT: i32 = EbpfRuntimeConfig::TAIL_CALL_CHAIN_LIMIT;
     const UNINITIALIZED_DEPTH: i32 = i32::MIN;
 
     // WTO only covers labels reachable from entry.
@@ -131,6 +161,14 @@ fn validate_tail_call_chain_depth(
             .expect("reachable label missing SCC");
 
         if is_tail_call_site(prog.instruction_at(label), platform) {
+            if matches!(prog.instruction_at(label), Instruction::Call(_))
+                && let Some(violation) =
+                    tail_call_stack_violation(label.call_stack_depth(), runtime)
+            {
+                return Err(InvalidControlFlow {
+                    message: format!("{violation} (at {label})"),
+                });
+            }
             *tail_sites_per_scc
                 .get_mut(src_scc)
                 .expect("missing SCC tail count") += 1;
@@ -375,9 +413,10 @@ impl Program {
             .validate()
             .map_err(|message| InvalidControlFlow { message })?;
 
-        pass_validate_instruction_support(inst_seq, info)?;
+        pass_validate_instruction_support(inst_seq, info, platform)?;
         let resolved_kfunc_calls = pass_resolve_kfunc_calls(inst_seq, info, platform)?;
         let lowered_pseudo_loads = pass_lower_pseudo_loads(inst_seq, info)?;
+        pass_validate_one_per_program_maps(inst_seq, &lowered_pseudo_loads, info, platform)?;
 
         let mut builder = CfgBuilder::new();
         pass_populate_nodes(
@@ -388,14 +427,16 @@ impl Program {
         );
         pass_validate_control_flow_targets(&builder, inst_seq)?;
         pass_connect_edges(&mut builder, inst_seq, options.must_have_exit)?;
-        pass_inline_local_calls(
-            &mut builder,
-            inst_seq,
-            options.runtime.max_call_stack_frames,
-        )?;
+        pass_inline_local_calls(&mut builder, inst_seq, platform, &options.runtime)?;
 
-        let wto = Wto::new(&builder.prog.cfg);
-        pass_validate_tail_call_depth(&builder.prog, &wto, platform)?;
+        // Fails if loops nest deeper than max_loop_nesting_depth.
+        let wto =
+            Wto::new(&builder.prog.cfg, options.runtime.max_loop_nesting_depth).map_err(|err| {
+                InvalidControlFlow {
+                    message: err.to_string(),
+                }
+            })?;
+        pass_validate_tail_calls(&builder.prog, &wto, platform, &options.runtime)?;
         pass_compute_callback_metadata(&mut builder.prog);
         if options.runtime.check_for_termination {
             pass_insert_termination_counters(&mut builder, &wto);
@@ -424,12 +465,16 @@ impl Program {
 fn pass_validate_instruction_support(
     insts: &InstructionSeq,
     info: &ProgramInfo,
+    platform: &dyn EbpfPlatform,
 ) -> Result<(), InvalidControlFlow> {
     for (label, inst, _) in insts {
-        if let Some(reason) = check_instruction_feature_support(inst, info) {
+        if let Some(reason) = check_instruction_feature_support(inst, info, platform) {
             return Err(InvalidControlFlow {
                 message: match reason.kind {
                     RejectKind::Capability => format!("rejected: {} (at {})", reason.detail, label),
+                    RejectKind::NotImplemented => {
+                        format!("not implemented: {} (at {})", reason.detail, label)
+                    }
                 },
             });
         }
@@ -473,10 +518,10 @@ fn pass_resolve_kfunc_calls(
 /// Pass: LowerPseudoLoads
 /// Reads    : instruction sequence, program info (`map_descriptors`).
 /// Writes   : returns a `Label -> Instruction` map with the concrete replacement
-///            for every `LoadPseudo` that is lowered. `CodeAddr` `LoadPseudo`
-///            instructions are intentionally excluded so they remain observable
-///            to the abstract transformer (which types them as `T_FUNC`); every
-///            other kind is replaced.
+///            for every `LoadPseudo` that is lowered. `CodeAddr`, `FuncAddr` and
+///            `ExternAddr` `LoadPseudo` instructions are intentionally excluded so
+///            they remain observable to the abstract transformer (which types them
+///            as `T_FUNC`, and as an unknown number); every other kind is replaced.
 /// Throws   : `InvalidControlFlow` if a `MapByIdx` / `MapValueByIdx` references
 ///            an out-of-range map descriptor.
 /// Invariant: `pass_populate_nodes` consults this map to substitute `LoadPseudo`
@@ -488,7 +533,12 @@ fn pass_lower_pseudo_loads(
     let mut lowered = LoweredPseudoLoads::new();
     for (label, inst, _) in insts {
         if let Instruction::LoadPseudo(pseudo) = inst
-            && pseudo.addr.kind != PseudoAddressKind::CodeAddr
+            && !matches!(
+                pseudo.addr.kind,
+                PseudoAddressKind::CodeAddr
+                    | PseudoAddressKind::FuncAddr
+                    | PseudoAddressKind::ExternAddr
+            )
         {
             lowered.insert(label.clone(), resolve_pseudo_load(pseudo, info)?);
         }
@@ -496,11 +546,75 @@ fn pass_lower_pseudo_loads(
     Ok(lowered)
 }
 
+/// Pass: ValidateOnePerProgramMaps
+/// Reads    : lowered instruction sequence, program info (`map_descriptors`), platform map types.
+/// Writes   : nothing.
+/// Throws   : `InvalidControlFlow` if the program references two different maps of a type the
+///            platform marks `one_per_program`, or a map of maps whose inner map has such a type.
+/// Notes    : A program is bound to one map of such a type (Linux cgroup storage), and a helper
+///            taking a map of that type (bpf_get_local_storage) reaches the bound map's storage
+///            whichever map it is passed, while the analysis sizes the result by the map passed.
+///            The two agree only when the program names a single map of the type, and names it
+///            directly: a lookup in a map of maps yields the inner map without binding it.
+///            The references counted are this program's own; the descriptor table is shared by
+///            all programs of an ELF object, which may each use a different map.
+fn pass_validate_one_per_program_maps(
+    insts: &InstructionSeq,
+    lowered_pseudo_loads: &LoweredPseudoLoads,
+    info: &ProgramInfo,
+    platform: &dyn EbpfPlatform,
+) -> Result<(), InvalidControlFlow> {
+    let find_descriptor = |mapfd: i32| -> Option<&EbpfMapDescriptor> {
+        info.map_descriptors.iter().find(|m| m.original_fd == mapfd)
+    };
+    let mut bound_fd_of_type: BTreeMap<u32, i32> = BTreeMap::new();
+    for (label, original, _) in insts {
+        let mapfd = match lowered_pseudo_loads.get(label).unwrap_or(original) {
+            Instruction::LoadMapFd(load_fd) => load_fd.mapfd,
+            Instruction::LoadMapAddress(load_address) => load_address.mapfd,
+            _ => continue,
+        };
+        let Some(mut desc) = find_descriptor(mapfd) else {
+            continue;
+        };
+        let mut map_type = platform.get_map_type(desc.map_type);
+        if map_type.one_per_program
+            && *bound_fd_of_type.entry(desc.map_type).or_insert(mapfd) != mapfd
+        {
+            return Err(InvalidControlFlow {
+                message: format!(
+                    "rejected: only one map of type {} is allowed per program (at {label})",
+                    map_type.name
+                ),
+            });
+        }
+        // Inner maps may nest, and a crafted table may make them cyclic.
+        let mut seen = BTreeSet::from([mapfd]);
+        while map_type.value_type == EbpfMapValueType::Map && seen.insert(desc.inner_map_fd) {
+            let Some(inner) = find_descriptor(desc.inner_map_fd) else {
+                break;
+            };
+            desc = inner;
+            map_type = platform.get_map_type(desc.map_type);
+            if map_type.one_per_program {
+                return Err(InvalidControlFlow {
+                    message: format!(
+                        "rejected: map of type {} cannot be an inner map (at {label})",
+                        map_type.name
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Pass: PopulateNodes (BuildInitialCfg, populate step).
 /// Reads    : instruction sequence, resolved-kfunc map, lowered-pseudo-load map.
 /// Writes   : inserts one CFG node per live instruction into `builder` (labels +
 ///            instructions). `CallBtf` is replaced with the resolved `Call`;
-///            non-`CodeAddr` `LoadPseudo` is replaced with its lowered form;
+///            `LoadPseudo` other than `CodeAddr`, `FuncAddr` and `ExternAddr` is
+///            replaced with its lowered form;
 ///            every other instruction is inserted verbatim.
 /// Invariant: `pass_validate_instruction_support`, `pass_resolve_kfunc_calls`,
 ///            and `pass_lower_pseudo_loads` have been applied on the same
@@ -653,47 +767,45 @@ fn pass_connect_edges(
 }
 
 /// Pass: InlineLocalCalls
-/// Reads    : instruction sequence, `max_call_stack_frames` bound.
+/// Reads    : instruction sequence, `max_call_stack_frames` and `max_inlined_calls` bounds.
 /// Writes   : for every `CallLocal` in the sequence, clones the callee region
 ///            into the CFG under a unique stack-frame prefix. Recurses into
-///            nested calls.
+///            nested calls. Every cloned tail-call site also gets a synthetic
+///            Exit back to the caller, for the case where the tail call succeeds.
 /// Throws   : `InvalidControlFlow` on illegal recursion or exceeding the
-///            call-stack frame bound.
-/// Invariant: `pass_connect_edges` has been applied — inlining walks existing
-///            parents/children. Restricted to callees that are reachable after
-///            edge connection, which is why this runs as a separate pass rather
-///            than during population.
+///            call-stack frame or inlined-call bound.
+/// Invariant: `pass_connect_edges` has been applied — inlining walks the children
+///            it connected, as they were before this pass, so the result does not
+///            depend on the order in which call sites are expanded. Restricted to
+///            callees that are reachable after edge connection, which is why this
+///            runs as a separate pass rather than during population.
 fn pass_inline_local_calls(
     builder: &mut CfgBuilder,
     insts: &InstructionSeq,
-    max_call_stack_frames: i32,
+    platform: &dyn EbpfPlatform,
+    runtime: &EbpfRuntimeConfig,
 ) -> Result<(), InvalidControlFlow> {
     debug_assert!(
         insts.is_empty() || !builder.prog.cfg.children_of(&Label::entry()).is_empty(),
         "pass_connect_edges must run before pass_inline_local_calls"
     );
+    let context = InlineContext {
+        original_cfg: builder.prog.cfg.clone(),
+        platform,
+        runtime,
+    };
     for (label, inst, _) in insts {
         if let Instruction::CallLocal(call_local) = inst {
-            add_cfg_nodes(builder, label, &call_local.target, max_call_stack_frames)?;
+            add_cfg_nodes(
+                builder,
+                &context,
+                label,
+                &call_local.target,
+                BTreeSet::new(),
+            )?;
         }
     }
     Ok(())
-}
-
-/// Pass: ValidateTailCallDepth
-/// Reads    : Program (CFG + instructions), Wto, platform.
-/// Writes   : nothing.
-/// Throws   : `InvalidControlFlow` if the reachable tail-call chain exceeds
-///            the fixed limit (33).
-/// Notes    : Counts tail-call sites along the longest path through the
-///            reachable maximal-SCC DAG so cycles do not inflate depth.
-///            Maximal SCCs are derived from WTO nesting.
-fn pass_validate_tail_call_depth(
-    prog: &Program,
-    wto: &Wto,
-    platform: &dyn EbpfPlatform,
-) -> Result<(), InvalidControlFlow> {
-    validate_tail_call_chain_depth(prog, wto, platform)
 }
 
 /// Pass: ComputeCallbackMetadata
@@ -721,37 +833,32 @@ fn pass_compute_callback_metadata(prog: &mut Program) {
         callback_target_labels.insert(label.from);
     }
 
-    let has_reachable_top_level_exit = |start: &Label, prog: &Program| -> bool {
-        let mut seen = BTreeSet::new();
-        let mut worklist = vec![start.clone()];
-        while let Some(label) = worklist.pop() {
-            if !seen.insert(label.clone()) {
-                continue;
-            }
-            if label == Label::exit() {
-                return true;
-            }
-            if label != Label::entry()
-                && prog.cfg().contains(&label)
-                && matches!(prog.instruction_at(&label), Instruction::Exit(_))
-                && label.stack_frame_prefix.is_empty()
-            {
-                return true;
-            }
-            for child in prog.cfg().children_of(&label) {
-                worklist.push(child.clone());
-            }
+    // A label reaches a top-level Exit iff it is found by one backward traversal from Label::exit
+    // and every top-level Exit instruction. Computing this once for the whole CFG keeps the pass
+    // linear; a forward search per candidate label would be quadratic in program size.
+    let mut reaches_top_level_exit = BTreeSet::new();
+    let mut worklist = vec![Label::exit()];
+    worklist.extend(
+        prog.labels()
+            .filter(|label| {
+                **label != Label::entry()
+                    && **label != Label::exit()
+                    && label.stack_frame_prefix.is_empty()
+                    && matches!(prog.instruction_at(label), Instruction::Exit(_))
+            })
+            .cloned(),
+    );
+    while let Some(label) = worklist.pop() {
+        if !reaches_top_level_exit.insert(label.clone()) {
+            continue;
         }
-        false
-    };
-
-    let mut callback_targets_with_exit = BTreeSet::new();
-    for label_num in &callback_target_labels {
-        let label = Label::new(*label_num);
-        if has_reachable_top_level_exit(&label, prog) {
-            callback_targets_with_exit.insert(*label_num);
-        }
+        worklist.extend(prog.cfg().parents_of(&label).iter().cloned());
     }
+    let callback_targets_with_exit = callback_target_labels
+        .iter()
+        .copied()
+        .filter(|&label_num| reaches_top_level_exit.contains(&Label::new(label_num)))
+        .collect();
     prog.callback_target_labels = callback_target_labels;
     prog.callback_targets_with_exit = callback_targets_with_exit;
 }
@@ -804,6 +911,8 @@ fn pass_extract_assertions(
 /// that keep the CFG, instruction map, and assertion map in sync.
 struct CfgBuilder {
     prog: Program,
+    /// Number of local call instances inlined so far, checked against `max_inlined_calls`.
+    inlined_calls: i32,
 }
 
 impl CfgBuilder {
@@ -831,6 +940,7 @@ impl CfgBuilder {
                 callback_target_labels: BTreeSet::new(),
                 callback_targets_with_exit: BTreeSet::new(),
             },
+            inlined_calls: 0,
         }
     }
 
@@ -939,6 +1049,7 @@ pub fn has_fall(ins: &Instruction) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RejectKind {
     Capability,
+    NotImplemented,
 }
 
 #[derive(Clone, Debug)]
@@ -991,9 +1102,33 @@ fn require_base(groups: u32, need_64: bool) -> Option<RejectionReason> {
     )
 }
 
+/// The descriptor of the map whose fd or value address the instruction loads, or `None` if it loads
+/// none. A map index out of range also gives `None`; `pass_lower_pseudo_loads` rejects it.
+fn loaded_map<'a>(ins: &Instruction, info: &'a ProgramInfo) -> Option<&'a EbpfMapDescriptor> {
+    let find_descriptor = |mapfd: i32| {
+        info.map_descriptors
+            .iter()
+            .find(move |m| m.original_fd == mapfd)
+    };
+    match ins {
+        Instruction::LoadMapFd(p) => find_descriptor(p.mapfd),
+        Instruction::LoadMapAddress(p) => find_descriptor(p.mapfd),
+        Instruction::LoadPseudo(p)
+            if matches!(
+                p.addr.kind,
+                PseudoAddressKind::MapByIdx | PseudoAddressKind::MapValueByIdx
+            ) =>
+        {
+            info.map_descriptors.get(usize::try_from(p.addr.imm).ok()?)
+        }
+        _ => None,
+    }
+}
+
 fn check_instruction_feature_support(
     ins: &Instruction,
     info: &ProgramInfo,
+    platform: &dyn EbpfPlatform,
 ) -> Option<RejectionReason> {
     let reject_capability = |detail: &str| RejectionReason {
         kind: RejectKind::Capability,
@@ -1054,9 +1189,19 @@ fn check_instruction_feature_support(
             return Some(reject_capability("requires conformance group base64"));
         }
         match lp.addr.kind {
-            // All pseudo address kinds are lowered during CFG construction.
-            PseudoAddressKind::VariableAddr
-            | PseudoAddressKind::CodeAddr
+            // imm is a variable id, not the address the instruction loads, and the platform
+            // has no hook that describes the variable behind an id. Modelling the result as
+            // the id would let a branch on the loaded address be pruned at verification time.
+            PseudoAddressKind::VariableAddr => {
+                return Some(RejectionReason {
+                    kind: RejectKind::NotImplemented,
+                    detail: "lddw variable_addr pseudo".to_string(),
+                });
+            }
+            // Resolved during CFG construction.
+            PseudoAddressKind::CodeAddr
+            | PseudoAddressKind::ExternAddr
+            | PseudoAddressKind::FuncAddr
             | PseudoAddressKind::MapByIdx
             | PseudoAddressKind::MapValueByIdx => {}
         }
@@ -1065,6 +1210,18 @@ fn check_instruction_feature_support(
         && !supports(groups, conformance_groups::BASE64)
     {
         return Some(reject_capability("requires conformance group base64"));
+    }
+    // A sleepable program can hold a map value across a sleep, so it may only use maps whose
+    // elements outlive it. Type 0 says nothing about the map, and is not restricted.
+    if info.program_type.is_sleepable
+        && let Some(map) = loaded_map(ins, info)
+        && map.map_type != 0
+        && !platform.get_map_type(map.map_type).usable_in_sleepable
+    {
+        return Some(reject_capability(&format!(
+            "map type {} is not allowed in a sleepable program",
+            map.map_type
+        )));
     }
     if let Instruction::Mem(Mem {
         access, is_signed, ..
@@ -1077,8 +1234,15 @@ fn check_instruction_feature_support(
             return Some(reject_capability("requires conformance group base64"));
         }
     }
-    if matches!(ins, Instruction::Packet(_)) && !supports(groups, conformance_groups::PACKET) {
-        return Some(reject_capability("requires conformance group packet"));
+    if matches!(ins, Instruction::Packet(_)) {
+        if !supports(groups, conformance_groups::PACKET) {
+            return Some(reject_capability("requires conformance group packet"));
+        }
+        if !info.program_type.legacy_packet_access {
+            return Some(reject_capability(
+                "legacy packet access is unavailable for this program type",
+            ));
+        }
     }
     if let Instruction::Atomic(atomic) = ins
         && let r @ Some(_) = require_group_pair(
@@ -1098,27 +1262,15 @@ fn check_instruction_feature_support(
 type ResolvedKfuncCalls = BTreeMap<Label, Call>;
 type LoweredPseudoLoads = BTreeMap<Label, Instruction>;
 
-fn merge_imm32_to_u64(lo: i32, hi: i32) -> u64 {
-    (lo as u32 as u64) | ((hi as u32 as u64) << 32)
-}
-
-/// Resolve a `LoadPseudo` to a concrete instruction before abstract interpretation.
+/// Lower a single `LoadPseudo` to a concrete instruction.
+/// `MapByIdx` / `MapValueByIdx` are rewritten against the current map descriptor table.
+/// `CodeAddr`, `FuncAddr` and `ExternAddr` are kept as `LoadPseudo` by `pass_lower_pseudo_loads` so
+/// the abstract transformer can type them (`T_FUNC`, and an unknown number); this helper is never
+/// called for them. `VariableAddr` is rejected earlier, by `pass_validate_instruction_support`.
 fn resolve_pseudo_load(
     pseudo: &LoadPseudo,
     info: &ProgramInfo,
 ) -> Result<Instruction, InvalidControlFlow> {
-    if matches!(pseudo.addr.kind, PseudoAddressKind::VariableAddr) {
-        return Ok(Instruction::Bin(Bin {
-            op: BinOp::MOV,
-            dst: pseudo.dst,
-            v: Value::Imm(Imm {
-                v: merge_imm32_to_u64(pseudo.addr.imm, pseudo.addr.next_imm),
-            }),
-            is64: true,
-            lddw: true,
-        }));
-    }
-
     let descriptors = &info.map_descriptors;
     if pseudo.addr.imm < 0 || (pseudo.addr.imm as usize) >= descriptors.len() {
         return Err(InvalidControlFlow {
@@ -1148,16 +1300,32 @@ fn resolve_pseudo_load(
 // add_cfg_nodes — inline function macros
 // ---------------------------------------------------------------------------
 
+/// What stays the same while the local calls of a program are inlined.
+struct InlineContext<'a> {
+    /// The graph as connected before any call was inlined.
+    original_cfg: Cfg,
+    platform: &'a dyn EbpfPlatform,
+    runtime: &'a EbpfRuntimeConfig,
+}
+
 /// Update a control-flow graph to inline function macros.
 ///
 /// Walks the transitive closure of CFG nodes starting at `entry_label` and
 /// ending at any exit instruction, cloning them into the caller's stack frame.
+///
+/// The macro's blocks are found in `context.original_cfg`, never in the graph under construction:
+/// once a call site inside the macro has itself been inlined, its live successor is that other
+/// expansion, and following it would clone another frame's blocks, Exit included, into this frame.
+/// `active_call_sites` holds the call sites of the frames being expanded; a macro that reaches one
+/// of them calls back into an active frame.
 fn add_cfg_nodes(
     builder: &mut CfgBuilder,
+    context: &InlineContext,
     caller_label: &Label,
     entry_label: &Label,
-    max_call_stack_frames: i32,
+    mut active_call_sites: BTreeSet<i32>,
 ) -> Result<(), InvalidControlFlow> {
+    let runtime = context.runtime;
     // Guard at the entry so the check applies uniformly to all invocations
     // (including the top-level one), matching upstream PR #1070.
     let caller_label_str = format!("{caller_label}");
@@ -1166,11 +1334,28 @@ fn add_cfg_nodes(
         .filter(|&c| c == STACK_FRAME_DELIMITER)
         .count() as i32
         + 2;
-    if stack_frame_depth > max_call_stack_frames {
+    if stack_frame_depth > runtime.max_call_stack_frames {
         return Err(InvalidControlFlow {
-            message: "too many call stack frames".to_string(),
+            message: format!(
+                "call stack frames exceed {} (max_call_stack_frames)",
+                runtime.max_call_stack_frames
+            ),
         });
     }
+    // The depth bound alone does not bound the size of the inlined program: a chain
+    // of callees that each call the next k times clones the innermost one k^depth
+    // times. Bound the number of call instances so the CFG stays at most
+    // max_inlined_calls times the program size.
+    builder.inlined_calls += 1;
+    if builder.inlined_calls > runtime.max_inlined_calls {
+        return Err(InvalidControlFlow {
+            message: format!(
+                "inlined local calls exceed {} (max_inlined_calls)",
+                runtime.max_inlined_calls
+            ),
+        });
+    }
+    active_call_sites.insert(caller_label.from);
 
     let mut first = true;
 
@@ -1202,7 +1387,8 @@ fn add_cfg_nodes(
     seen_labels.insert(entry_label.clone());
 
     while let Some(macro_label) = macro_labels.pop_first() {
-        if stack_frame_prefix == macro_label.stack_frame_prefix {
+        // Only call sites are active, and a jump label's source is never one.
+        if active_call_sites.contains(&macro_label.from) {
             return Err(InvalidControlFlow {
                 message: format!("{stack_frame_prefix}: illegal recursion"),
             });
@@ -1229,14 +1415,7 @@ fn add_cfg_nodes(
         }
 
         // Walk all successor nodes, enqueuing any not-yet-cloned macro block.
-        let next_macro_nodes: Vec<Label> = builder
-            .prog
-            .cfg
-            .children_of(&macro_label)
-            .iter()
-            .cloned()
-            .collect();
-        for next_macro_label in &next_macro_nodes {
+        for next_macro_label in context.original_cfg.children_of(&macro_label) {
             if *next_macro_label != Label::exit() && !seen_labels.contains(next_macro_label) {
                 macro_labels.insert(next_macro_label.clone());
                 seen_labels.insert(next_macro_label.clone());
@@ -1253,14 +1432,7 @@ fn add_cfg_nodes(
     // pointer that walks out of bounds across iterations.
     for macro_label in &seen_labels {
         let label = Label::new_full(macro_label.from, macro_label.to, stack_frame_prefix.clone());
-        let next_macro_nodes: Vec<Label> = builder
-            .prog
-            .cfg
-            .children_of(macro_label)
-            .iter()
-            .cloned()
-            .collect();
-        for next_macro_label in &next_macro_nodes {
+        for next_macro_label in context.original_cfg.children_of(macro_label) {
             if *next_macro_label == Label::exit() {
                 // This is an exit transition, so add an edge to the block to
                 // execute upon returning from the macro.
@@ -1273,6 +1445,25 @@ fn add_cfg_nodes(
                 );
                 builder.add_child(&label, &next_label);
             }
+        }
+        if is_tail_call_site(builder.prog.instruction_at(&label), context.platform) {
+            // A successful tail call replaces only the current frame: the target program's exit
+            // returns to the caller of this subprogram, with the target's r0 and without running
+            // the rest of the subprogram. Give the site a second successor that pops the frame
+            // like an Exit would and sets r0 to the target's return value. The call itself, as a
+            // packet-reallocating helper, forgets packet pointers that the target may have
+            // invalidated.
+            let tail_exit_label =
+                Label::new_full(label.from, exit_to_label.from, stack_frame_prefix.clone());
+            builder.insert(
+                tail_exit_label.clone(),
+                Instruction::Exit(Exit {
+                    stack_frame_prefix: Rc::from(stack_frame_prefix.as_str()),
+                    after_tail_call: true,
+                }),
+            );
+            builder.add_child(&label, &tail_exit_label);
+            builder.add_child(&tail_exit_label, &exit_to_label);
         }
     }
 
@@ -1289,7 +1480,7 @@ fn add_cfg_nodes(
             && let Instruction::CallLocal(cl) = builder.prog.instruction_at(&label)
         {
             let target = cl.target.clone();
-            add_cfg_nodes(builder, &label, &target, max_call_stack_frames)?;
+            add_cfg_nodes(builder, context, &label, &target, active_call_sites.clone())?;
         }
     }
 
@@ -1306,8 +1497,9 @@ mod tests {
     };
     use crate::linux::linux_platform::LinuxPlatform;
     use crate::spec::config::EbpfVerifierOptions;
-    use crate::spec::type_descriptors::{EbpfMapDescriptor, ProgramInfo};
+    use crate::spec::type_descriptors::{EbpfMapAccess, EbpfMapDescriptor, ProgramInfo};
     use std::rc::Rc;
+    use std::sync::Arc;
 
     fn create_simple_seq() -> InstructionSeq {
         // 0: MOV r1, 10
@@ -1328,10 +1520,20 @@ mod tests {
                 Label::new(1),
                 Instruction::Exit(crate::ir::syntax::Exit {
                     stack_frame_prefix: Rc::from(""),
+                    after_tail_call: false,
                 }),
                 None,
             ),
         ]
+    }
+
+    /// A platform that verifies an xdp program: whether a helper such as bpf_tail_call may be called
+    /// depends on the type of the program.
+    fn xdp_platform() -> LinuxPlatform {
+        let mut platform = LinuxPlatform::new();
+        let program_type = platform.get_program_type("xdp", "");
+        platform.set_program_type(&program_type);
+        platform
     }
 
     #[test]
@@ -1388,6 +1590,7 @@ mod tests {
                 Label::new(1),
                 Instruction::Exit(crate::ir::syntax::Exit {
                     stack_frame_prefix: Rc::from(""),
+                    after_tail_call: false,
                 }),
                 None,
             ),
@@ -1413,7 +1616,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lddw_variable_addr_is_lowered_to_mov_imm64() {
+    fn test_lddw_variable_addr_is_rejected() {
         let seq = vec![
             (
                 Label::new(0),
@@ -1431,6 +1634,7 @@ mod tests {
                 Label::new(1),
                 Instruction::Exit(Exit {
                     stack_frame_prefix: Rc::from(""),
+                    after_tail_call: false,
                 }),
                 None,
             ),
@@ -1439,25 +1643,13 @@ mod tests {
         let mut info = ProgramInfo::default();
         let platform = LinuxPlatform::new();
         let opts = EbpfVerifierOptions::default();
-        let program =
-            Program::from_sequence(&seq, &mut info, &platform, &opts).expect("expected valid CFG");
-
-        let lowered = program.instruction_at(&Label::new(0));
-        match lowered {
-            Instruction::Bin(bin) => {
-                assert_eq!(bin.op, BinOp::MOV);
-                assert!(bin.is64);
-                assert!(bin.lddw);
-                assert_eq!(bin.dst, Reg { v: 1 });
-                assert_eq!(
-                    bin.v,
-                    Value::Imm(crate::ir::syntax::Imm {
-                        v: 0x1122_3344_5566_7788
-                    })
-                );
-            }
-            _ => panic!("expected LoadPseudo to be lowered into Bin::MOV"),
-        }
+        let Err(err) = Program::from_sequence(&seq, &mut info, &platform, &opts) else {
+            panic!("the address of a platform variable is not modeled")
+        };
+        assert_eq!(
+            err.message,
+            "not implemented: lddw variable_addr pseudo (at 0)"
+        );
     }
 
     #[test]
@@ -1479,6 +1671,7 @@ mod tests {
                 Label::new(1),
                 Instruction::Exit(Exit {
                     stack_frame_prefix: Rc::from(""),
+                    after_tail_call: false,
                 }),
                 None,
             ),
@@ -1518,6 +1711,7 @@ mod tests {
                 Label::new(1),
                 Instruction::Exit(Exit {
                     stack_frame_prefix: Rc::from(""),
+                    after_tail_call: false,
                 }),
                 None,
             ),
@@ -1567,12 +1761,13 @@ mod tests {
             Label::new(34),
             Instruction::Exit(Exit {
                 stack_frame_prefix: Rc::from(""),
+                after_tail_call: false,
             }),
             None,
         ));
 
         let mut info = ProgramInfo::default();
-        let platform = LinuxPlatform::new();
+        let platform = xdp_platform();
         let opts = EbpfVerifierOptions::default();
         let Err(err) = Program::from_sequence(&seq, &mut info, &platform, &opts) else {
             panic!("must reject >33 tail calls")
@@ -1603,12 +1798,13 @@ mod tests {
             Label::new(33),
             Instruction::Exit(Exit {
                 stack_frame_prefix: Rc::from(""),
+                after_tail_call: false,
             }),
             None,
         ));
 
         let mut info = ProgramInfo::default();
-        let platform = LinuxPlatform::new();
+        let platform = xdp_platform();
         let opts = EbpfVerifierOptions::default();
         Program::from_sequence(&seq, &mut info, &platform, &opts)
             .expect("depth 33 should be accepted");
@@ -1633,13 +1829,14 @@ mod tests {
                 Label::new(1),
                 Instruction::Exit(Exit {
                     stack_frame_prefix: Rc::from(""),
+                    after_tail_call: false,
                 }),
                 None,
             ),
         ];
 
         let mut info = ProgramInfo::default();
-        info.map_descriptors.push(EbpfMapDescriptor {
+        Arc::make_mut(&mut info.map_descriptors).push(EbpfMapDescriptor {
             original_fd: 123,
             map_type: 1,
             key_size: 4,
@@ -1648,6 +1845,7 @@ mod tests {
             inner_map_fd: 0,
             name: String::new(),
             is_inner_map_template: false,
+            program_access: EbpfMapAccess::ReadWrite,
         });
         let platform = LinuxPlatform::new();
         let opts = EbpfVerifierOptions::default();
@@ -1677,6 +1875,7 @@ mod tests {
                 Label::new(1),
                 Instruction::Exit(Exit {
                     stack_frame_prefix: Rc::from(""),
+                    after_tail_call: false,
                 }),
                 None,
             ),
@@ -1710,6 +1909,7 @@ mod tests {
                 Label::new(1),
                 Instruction::Exit(Exit {
                     stack_frame_prefix: Rc::from(""),
+                    after_tail_call: false,
                 }),
                 None,
             ),
@@ -1746,6 +1946,7 @@ mod tests {
             Label::new(34),
             Instruction::Exit(Exit {
                 stack_frame_prefix: Rc::from(""),
+                after_tail_call: false,
             }),
             None,
         ));

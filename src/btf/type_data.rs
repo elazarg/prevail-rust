@@ -162,7 +162,12 @@ impl BtfTypeData {
                 ..
             } => {
                 let elem_size = self.get_size_inner(*element_type, visited)?;
-                count_of_elements.checked_mul(elem_size).unwrap_or(0)
+                // Like libbpf's `btf__resolve_size`, refuse a size that does not fit: any other answer
+                // would misplace what follows, and libbtf's wrapped product does. A loader rejects such
+                // an object, so nothing that loads is lost.
+                count_of_elements.checked_mul(elem_size).ok_or_else(|| {
+                    UnmarshalError(format!("BTF array type {id} is larger than 4 GiB"))
+                })?
             }
             BtfKind::Typedef { type_id, .. }
             | BtfKind::Volatile { type_id }

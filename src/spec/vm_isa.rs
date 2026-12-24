@@ -286,7 +286,7 @@ impl EbpfInst {
     }
 
     #[inline]
-    pub fn new(opcode: u8, dst: u8, src: u8, offset: i16, imm: i32) -> Self {
+    pub const fn new(opcode: u8, dst: u8, src: u8, offset: i16, imm: i32) -> Self {
         Self {
             opcode,
             dst_src: (dst & 0x0f) | ((src & 0x0f) << 4),

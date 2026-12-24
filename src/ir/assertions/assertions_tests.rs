@@ -25,7 +25,12 @@ fn test_assertions_add_reg() {
     // 2. TypeConstraint(src, PtrOrNum)
     // 3. Addable(src, dst)
     // 4. Addable(dst, src)
-    assert_eq!(assertions.len(), 4);
+    // 5. NonNull(dst)
+    // 6. NonNull(src)
+    assert_eq!(assertions.len(), 6);
+    for (assertion, v) in assertions[4..].iter().zip([1, 2]) {
+        assert_eq!(*assertion, Assertion::NonNull(NonNull { reg: Reg { v } }));
+    }
 
     if let Assertion::TypeConstraint(tc) = &assertions[0] {
         assert_eq!(tc.reg.v, 1);
@@ -50,7 +55,12 @@ fn test_assertions_add_imm() {
 
     // ADD dst, imm should generate:
     // 1. TypeConstraint(dst, PtrOrNum)
-    assert_eq!(assertions.len(), 1);
+    // 2. NonNull(dst)
+    assert_eq!(assertions.len(), 2);
+    assert_eq!(
+        assertions[1],
+        Assertion::NonNull(NonNull { reg: Reg { v: 1 } })
+    );
 
     if let Assertion::TypeConstraint(tc) = &assertions[0] {
         assert_eq!(tc.reg.v, 1);

@@ -49,7 +49,7 @@ const TYPE_SET: &str = r"\s*\{\s*([^}]*)\s*\}\s*";
 const CMPOP: &str = r"\s*(&?[=!]=|s?[<>]=?)\s*";
 const LABEL_PAT: &str = r"(<\w[a-zA-Z_0-9]*>)";
 const SPECIAL_VAR: &str = r"\s*(packet_size|meta_offset)\s*";
-const KIND: &str = r"\s*(svalue|uvalue|ctx_offset|map_fd|map_fd_programs|packet_offset|shared_offset|stack_offset|shared_region_size|stack_numeric_size|socket_offset|btf_id_offset|alloc_mem_offset|alloc_mem_size)\s*";
+const KIND: &str = r"\s*(svalue|uvalue|ctx_offset|map_fd|map_fd_programs|packet_offset|shared_offset|stack_offset|shared_region_size|shared_access|stack_numeric_size|func_offset|socket_offset|btf_id_offset|alloc_mem_offset|alloc_mem_size)\s*";
 const INTERVAL: &str = r"\s*\[([-+]?\d+),\s*([-+]?\d+)\]?\s*";
 const ARRAY_RANGE: &str = r"\s*\[([-+]?\d+)\.\.\.\s*([-+]?\d+)\]?\s*";
 const DOT: &str = r"[.]";
@@ -92,9 +92,13 @@ static RE_LOAD_MAP_ADDRESS: LazyLock<Regex> =
 static RE_LOAD_MAP_FD: LazyLock<Regex> =
     LazyLock::new(|| compile(&format!(r"^{WREG}{ASSIGN}map_fd(?:_programs)?\s+(\d+)\s*$")));
 static RE_PSEUDO_VARIABLE_ADDR: LazyLock<Regex> =
-    LazyLock::new(|| compile(&format!("^{WREG}{ASSIGN}variable_addr\\s+{IMM}$")));
+    LazyLock::new(|| compile(&format!("^{WREG}{ASSIGN}variable_addr\\({IMM}\\)\\s*$")));
 static RE_PSEUDO_CODE_ADDR: LazyLock<Regex> =
-    LazyLock::new(|| compile(&format!("^{WREG}{ASSIGN}code_addr\\s+{IMM}$")));
+    LazyLock::new(|| compile(&format!("^{WREG}{ASSIGN}code_addr\\({IMM}\\)\\s*$")));
+static RE_PSEUDO_EXTERN_ADDR: LazyLock<Regex> =
+    LazyLock::new(|| compile(&format!("^{WREG}{ASSIGN}extern_addr\\s*$")));
+static RE_PSEUDO_FUNC_ADDR: LazyLock<Regex> =
+    LazyLock::new(|| compile(&format!("^{WREG}{ASSIGN}func_addr\\s*$")));
 static RE_PSEUDO_MAP_BY_IDX: LazyLock<Regex> =
     LazyLock::new(|| compile(&format!(r"^{WREG}{ASSIGN}map_by_idx\({IMM}\)$")));
 static RE_PSEUDO_MVA: LazyLock<Regex> = LazyLock::new(|| {
@@ -265,6 +269,20 @@ static STR_TO_WIDTH: LazyLock<HashMap<&'static str, AccessSize>> = LazyLock::new
 // Helper functions
 // ---------------------------------------------------------------------------
 
+/// Look `token` up in an operator table. Panics with a message that says what kind of token is unknown.
+fn lookup_op<V: Copy>(table: &HashMap<&'static str, V>, token: &str, kind: &str) -> V {
+    *table
+        .get(token)
+        .unwrap_or_else(|| panic!("unknown {kind}: '{token}'"))
+}
+
+fn lookup_label(table: &BTreeMap<String, Label>, name: &str) -> Label {
+    table
+        .get(name)
+        .unwrap_or_else(|| panic!("undefined label: '{name}'"))
+        .clone()
+}
+
 fn is64_reg(s: &str) -> bool {
     s.as_bytes()[0] == b'r'
 }
@@ -373,7 +391,7 @@ fn make_deref(
 ) -> Deref {
     let offset = to_int(offset_str);
     Deref {
-        width: STR_TO_WIDTH[width_str],
+        width: lookup_op(&STR_TO_WIDTH, width_str, "memory width"),
         basereg: reg(basereg_str),
         offset: if sign_str.trim() == "-" {
             -offset
@@ -417,6 +435,7 @@ pub fn parse_instruction_with_platform(
     // exit
     if RE_EXIT.is_match(text) {
         return Instruction::Exit(Exit {
+            after_tail_call: false,
             stack_frame_prefix: Rc::from(""),
         });
     }
@@ -439,7 +458,7 @@ pub fn parse_instruction_with_platform(
     if let Some(m) = RE_CALL_LABEL.captures(text) {
         let label_str = m.get(1).unwrap().as_str().to_string();
         return Instruction::CallLocal(CallLocal {
-            target: label_name_to_label[&label_str].clone(),
+            target: lookup_label(label_name_to_label, &label_str),
             stack_frame_prefix: Rc::from(""),
         });
     }
@@ -476,9 +495,9 @@ pub fn parse_instruction_with_platform(
         let r = m.get(1).unwrap().as_str();
         let op_str = m.get(2).unwrap().as_str();
         let src = m.get(3).unwrap().as_str();
-        if let Some(&op) = STR_TO_BINOP.get(op_str) {
+        {
             return Instruction::Bin(Bin {
-                op,
+                op: lookup_op(&STR_TO_BINOP, op_str, "binary operator"),
                 dst: reg(r),
                 v: Value::Reg(reg(src)),
                 is64: is64_reg(r),
@@ -496,7 +515,7 @@ pub fn parse_instruction_with_platform(
             panic!("Invalid unary operation: {text}");
         }
         return Instruction::Un(Un {
-            op: STR_TO_UNOP[op_str],
+            op: lookup_op(&STR_TO_UNOP, op_str, "unary operator"),
             dst: reg(dst_str),
             is64: is64_reg(dst_str),
         });
@@ -549,6 +568,22 @@ pub fn parse_instruction_with_platform(
         }
     }
 
+    for (re, kind) in [
+        (&RE_PSEUDO_EXTERN_ADDR, PseudoAddressKind::ExternAddr),
+        (&RE_PSEUDO_FUNC_ADDR, PseudoAddressKind::FuncAddr),
+    ] {
+        if let Some(m) = re.captures(text) {
+            return Instruction::LoadPseudo(LoadPseudo {
+                dst: reg(m.get(1).unwrap().as_str()),
+                addr: PseudoAddress {
+                    kind,
+                    imm: 0,
+                    next_imm: 0,
+                },
+            });
+        }
+    }
+
     // <wreg> <op>= <imm> [ll]  (binary reg-imm)
     if let Some(m) = RE_BIN_IMM.captures(text) {
         let r = m.get(1).unwrap().as_str();
@@ -556,9 +591,9 @@ pub fn parse_instruction_with_platform(
         let imm_str = m.get(3).unwrap().as_str();
         let ll_str = m.get(4).unwrap().as_str();
         let lddw = !ll_str.is_empty();
-        if let Some(&op) = STR_TO_BINOP.get(op_str) {
+        {
             return Instruction::Bin(Bin {
-                op,
+                op: lookup_op(&STR_TO_BINOP, op_str, "binary operator"),
                 dst: reg(r),
                 v: Value::Imm(imm(imm_str, lddw)),
                 is64: is64_reg(r),
@@ -601,7 +636,11 @@ pub fn parse_instruction_with_platform(
 
     // lock *(u<width> *)(<reg> +/- <imm>) <atomicop> <reg> [fetch]
     if let Some(m) = RE_ATOMIC.captures(text) {
-        let op = STR_TO_ATOMICOP[m.get(6).unwrap().as_str()];
+        let op = lookup_op(
+            &STR_TO_ATOMICOP,
+            m.get(6).unwrap().as_str(),
+            "atomic operator",
+        );
         let fetch_matched = m.get(8).is_some();
         return Instruction::Atomic(Atomic {
             op,
@@ -619,7 +658,7 @@ pub fn parse_instruction_with_platform(
 
     // r0 = *(u<width> *)skb[...]  (packet access)
     if let Some(m) = RE_PACKET.captures(text) {
-        let width = STR_TO_WIDTH[m.get(1).unwrap().as_str()];
+        let width = lookup_op(&STR_TO_WIDTH, m.get(1).unwrap().as_str(), "memory width");
         let access = m.get(2).unwrap().as_str();
 
         if let Some(m2) = RE_PACKET_REG.captures(access) {
@@ -660,7 +699,7 @@ pub fn parse_instruction_with_platform(
         let right_str = m.get(3).unwrap().as_str();
         return Instruction::Assume(Assume {
             cond: Condition {
-                op: STR_TO_CMPOP[op_str],
+                op: lookup_op(&STR_TO_CMPOP, op_str, "comparison operator"),
                 left: reg(left_str),
                 right: reg_or_imm(right_str),
                 is64: is64_reg(left_str),
@@ -676,7 +715,11 @@ pub fn parse_instruction_with_platform(
             let cond = if let Some(m1) = m.get(1) {
                 let left_str = m1.as_str();
                 Some(Condition {
-                    op: STR_TO_CMPOP[m.get(2).unwrap().as_str()],
+                    op: lookup_op(
+                        &STR_TO_CMPOP,
+                        m.get(2).unwrap().as_str(),
+                        "comparison operator",
+                    ),
                     left: reg(left_str),
                     right: reg_or_imm(m.get(3).unwrap().as_str()),
                     is64: is64_reg(left_str),
@@ -686,7 +729,7 @@ pub fn parse_instruction_with_platform(
             };
             return Instruction::Jmp(Jmp {
                 cond,
-                target: label_name_to_label[&label_str].clone(),
+                target: lookup_label(label_name_to_label, &label_str),
             });
         }
     }
